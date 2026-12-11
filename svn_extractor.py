@@ -8,6 +8,7 @@ from tkinter import ttk, filedialog, messagebox, font as tkfont
 import threading
 import datetime
 import fnmatch
+import re
 import xml.etree.ElementTree as ET
 
 APP_TITLE = "SVN 커밋 파일 자동 추출 프로그램"
@@ -145,6 +146,37 @@ def source_relative_path(rel_path):
             return None
         return rest or None
     return None
+
+def parse_date(text):
+    """'YYYY-MM-DD' 를 date 로 변환. 형식이나 날짜가 틀리면 None"""
+    text = text.strip()
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        return None
+    try:
+        return datetime.date.fromisoformat(text)
+    except ValueError:
+        return None
+
+def parse_svn_log(xml_bytes, start, end, tz=None):
+    """svn log --xml -v 출력에서 커밋 시각(PC 시간대 기준) 날짜가 start~end 안인 커밋만 리비전 내림차순으로 반환.
+    svn 은 날짜 범위 앞에 '시작 시각 직전 리비전'을 끼워 주고 시각은 UTC 로 주므로, 시간대를 바꿔 다시 거른다."""
+    commits = []
+    for elem in ET.fromstring(xml_bytes).iter('logentry'):
+        date_text = elem.findtext('date')
+        if not date_text:
+            continue
+        time = datetime.datetime.fromisoformat(date_text.strip().replace('Z', '+00:00')).astimezone(tz)
+        if not (start <= time.date() <= end):
+            continue
+        commits.append({
+            'revision': int(elem.get('revision')),
+            'author': elem.findtext('author') or '',
+            'time': time,
+            'message': elem.findtext('msg') or '',
+            'paths': [(p.get('action'), (p.text or '').strip()) for p in elem.iter('path')],
+        })
+    commits.sort(key=lambda c: c['revision'], reverse=True)
+    return commits
 
 
 class ExtractResult:
