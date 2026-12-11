@@ -32,6 +32,47 @@ LOG_TAG_RULES = (
     ('작업 완료', 'done'),
 )
 
+# 화면 색 — 한곳에서 바꿀 수 있게 모아 둔다
+C = {
+    'bg': '#11161f', 'card': '#1a212d', 'field': '#131924', 'border': '#2a3342', 'field_border': '#3a4557',
+    'soft': '#202836',
+    'text': '#e6edf6', 'sub': '#9aa7b8', 'muted': '#6b7789',
+    'accent': '#3b82f6', 'accent_hover': '#2563eb', 'accent_soft': '#1e2f4d', 'accent_soft_hover': '#26406a',
+    'accent_text': '#7cb0ff',
+    'ok': '#22c55e', 'warn': '#f59e0b', 'error': '#ef4444', 'error_hover': '#dc2626',
+    'header': '#0b0f16', 'header_sub': '#8b98aa', 'header_accent': '#60a5fa',
+    'console': '#0b0f16', 'console_text': '#cbd5e1', 'console_select': '#1e3a8a',
+}
+
+# 로그 색 태그 (어두운 로그 창 배경용)
+LOG_TAG_COLORS = {'error': '#f87171', 'warn': '#fbbf24', 'extra': '#60a5fa', 'skip': '#64748b', 'done': '#4ade80'}
+
+
+def set_dark_titlebar(window):
+    """Windows 10/11 제목 표시줄도 어둡게 (지원하지 않는 Windows 에서는 그대로 둔다)"""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1)
+        for attribute in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (구 빌드는 19)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def make_card(parent, padding):
+    """흰 카드(1px 테두리)를 만들어 (바깥 틀, 안쪽 ttk 프레임) 을 돌려준다"""
+    outer = tk.Frame(parent, background=C['card'], highlightthickness=1,
+                     highlightbackground=C['border'], highlightcolor=C['border'])
+    inner = ttk.Frame(outer, style='Card.TFrame', padding=padding)
+    inner.pack(fill=tk.BOTH, expand=True)
+    return outer, inner
+
+
 
 def get_svn_path():
     """PyInstaller 환경에서도 svn.exe 경로를 찾을 수 있도록 처리"""
@@ -196,6 +237,61 @@ class ExtractResult:
         return len(self.missing) + len(self.local_changed) + len(self.rev_mismatch) + len(self.stale_class)
 
 
+class ThinProgress(tk.Canvas):
+    """얇은 진행 막대. ttk.Progressbar 에서 쓰던 것(config 의 mode/maximum/value, start, stop, ['value'])만 같은 방식으로 받는다.
+    ttk 막대는 clam 테마에서 두께를 줄일 수 없어 직접 그린다."""
+    PROGRESS_KEYS = ('mode', 'maximum', 'value')
+
+    def __init__(self, parent, height):
+        super().__init__(parent, height=height, highlightthickness=0, borderwidth=0, background=C['border'])
+        self._opts = {'mode': 'determinate', 'maximum': 100, 'value': 0}
+        self._job = None
+        self._pos = 0.0
+        self.bind('<Configure>', lambda e: self._draw())
+
+    def configure(self, cnf=None, **kw):
+        kw = {**(cnf or {}), **kw}
+        progress = {k: kw.pop(k) for k in self.PROGRESS_KEYS if k in kw}
+        self._opts.update(progress)
+        result = super().configure(**kw) if kw else None
+        if progress:
+            self._draw()
+        return result
+    config = configure
+
+    def __getitem__(self, key):
+        return self._opts[key] if key in self._opts else super().__getitem__(key)
+
+    def start(self, interval=12):
+        self.stop()
+        self._tick(interval)
+
+    def _tick(self, interval):
+        self._pos = (self._pos + 0.012) % 1.0
+        self._draw()
+        self._job = self.after(interval, lambda: self._tick(interval))
+
+    def stop(self):
+        """ttk.Progressbar.stop 처럼 값도 0으로 되돌린다"""
+        if self._job:
+            self.after_cancel(self._job)
+            self._job = None
+        self._opts['value'] = 0
+        self._draw()
+
+    def _draw(self):
+        self.delete('bar')
+        width, height = self.winfo_width(), self.winfo_height()
+        if self._opts['mode'] == 'indeterminate':
+            seg = width * 0.25
+            x0 = self._pos * (width + seg) - seg
+            x1 = x0 + seg
+        else:
+            x0, x1 = 0, width * min(1.0, float(self._opts['value']) / max(1, float(self._opts['maximum'])))
+        if x1 > x0:
+            self.create_rectangle(x0, 0, x1, height, fill=C['accent'], width=0, tags='bar')
+
+
 class HistoryDialog:
     """기간을 지정해 커밋 목록을 보고, 체크한 리비전을 메인 창의 기존 추출 흐름으로 넘기는 창"""
     CHECKED, UNCHECKED = '☑', '☐'
@@ -208,45 +304,51 @@ class HistoryDialog:
         self._query_seq = 0
 
         px = app.px
+        fam = app.font_family
         self.win = tk.Toplevel(app.root)
         self.win.title("SVN 커밋 히스토리")
         self.win.transient(app.root)
-        self.win.geometry(f"{px(820)}x{px(600)}")
-        self.win.minsize(px(600), px(420))
+        self.win.configure(background=C['bg'])
+        self.win.geometry(f"{px(880)}x{px(660)}")
+        self.win.minsize(px(660), px(480))
 
-        body = ttk.Frame(self.win, padding=(px(14), px(12), px(14), px(12)))
+        body = ttk.Frame(self.win, padding=(px(16), px(14), px(16), px(14)))
         body.pack(fill=tk.BOTH, expand=True)
         body.columnconfigure(0, weight=1)
 
-        # 기간
-        top = ttk.Frame(body)
-        top.grid(row=0, column=0, sticky=tk.EW)
+        # 기간 카드
+        card, top = make_card(body, (px(14), px(10), px(14), px(10)))
+        card.grid(row=0, column=0, sticky=tk.EW)
         today = datetime.date.today().isoformat()
         self.var_start = tk.StringVar(value=today)
         self.var_end = tk.StringVar(value=today)
-        ttk.Label(top, text="기간").pack(side=tk.LEFT, padx=(0, px(8)))
+        ttk.Label(top, text="기간", style='Field.TLabel').pack(side=tk.LEFT, padx=(0, px(10)))
         for var in (self.var_start, self.var_end):
-            entry = ttk.Entry(top, textvariable=var, width=12)
+            entry = ttk.Entry(top, textvariable=var, width=11)
             entry.pack(side=tk.LEFT)
             entry.bind('<Return>', lambda e: self.query())
             if var is self.var_start:
-                ttk.Label(top, text="~").pack(side=tk.LEFT, padx=px(6))
+                ttk.Label(top, text="~", style='Card.TLabel').pack(side=tk.LEFT, padx=px(6))
         for label, back in (("오늘", 0), ("어제", 1), ("최근 7일", 6)):
-            ttk.Button(top, text=label, command=lambda b=back: self._quick_range(b)).pack(side=tk.LEFT, padx=(px(6), 0))
-        ttk.Button(top, text="조회", command=self.query).pack(side=tk.LEFT, padx=(px(12), 0))
+            ttk.Button(top, text=label, style='Chip.TButton',
+                       command=lambda b=back: self._quick_range(b)).pack(side=tk.LEFT, padx=(px(6), 0))
+        ttk.Button(top, text="조회", style='Primary.TButton', command=self.query).pack(side=tk.RIGHT)
 
-        # 커밋 목록
-        list_frame = ttk.Frame(body)
-        list_frame.grid(row=1, column=0, sticky=tk.NSEW, pady=(px(10), 0))
+        # 커밋 목록 카드
+        card, list_frame = make_card(body, 0)
+        card.grid(row=1, column=0, sticky=tk.NSEW, pady=(px(10), 0))
         list_frame.columnconfigure(0, weight=1)
         list_frame.rowconfigure(0, weight=1)
         body.rowconfigure(1, weight=3)
-        columns = (('check', '', 36, tk.CENTER), ('rev', '리비전', 70, tk.E), ('time', '시각', 100, tk.CENTER),
-                   ('author', '작성자', 90, tk.W), ('msg', '메시지', 380, tk.W), ('files', '파일', 50, tk.E))
-        self.tree = ttk.Treeview(list_frame, columns=[c[0] for c in columns], show='headings', selectmode='browse')
+        columns = (('check', '', 40, tk.CENTER), ('rev', '리비전', 74, tk.CENTER), ('time', '시각', 100, tk.CENTER),
+                   ('author', '작성자', 100, tk.W), ('msg', '메시지', 400, tk.W), ('files', '파일', 50, tk.CENTER))
+        self.tree = ttk.Treeview(list_frame, columns=[c[0] for c in columns], show='headings',
+                                 selectmode='browse', style='History.Treeview')
         for key, title, width, anchor in columns:
-            self.tree.heading(key, text=title)
+            self.tree.heading(key, text=title, anchor=tk.W if anchor == tk.W else tk.CENTER)
             self.tree.column(key, width=px(width), anchor=anchor, stretch=(key == 'msg'))
+        self.tree.tag_configure('odd', background=C['soft'])
+        self.tree.tag_configure('on', foreground=C['accent_text'])
         self.tree.grid(row=0, column=0, sticky=tk.NSEW)
         scroll = ttk.Scrollbar(list_frame, command=self.tree.yview)
         scroll.grid(row=0, column=1, sticky=tk.NS)
@@ -258,40 +360,46 @@ class HistoryDialog:
 
         # 선택 버튼 / 상태 줄
         mid = ttk.Frame(body)
-        mid.grid(row=2, column=0, sticky=tk.EW, pady=(px(6), 0))
-        ttk.Button(mid, text="전체 선택", command=lambda: self._set_all(True)).pack(side=tk.LEFT)
-        ttk.Button(mid, text="전체 해제", command=lambda: self._set_all(False)).pack(side=tk.LEFT, padx=(px(6), 0))
+        mid.grid(row=2, column=0, sticky=tk.EW, pady=(px(8), 0))
+        ttk.Button(mid, text="전체 선택", style='Small.TButton', command=lambda: self._set_all(True)).pack(side=tk.LEFT)
+        ttk.Button(mid, text="전체 해제", style='Small.TButton',
+                   command=lambda: self._set_all(False)).pack(side=tk.LEFT, padx=(px(6), 0))
         self.label_status = ttk.Label(mid, text="", style='Status.TLabel')
         self.label_status.pack(side=tk.RIGHT)
 
-        # 선택한 커밋 상세
-        detail_frame = ttk.LabelFrame(body, text=" 선택한 커밋 ", padding=px(6))
-        detail_frame.grid(row=3, column=0, sticky=tk.NSEW, pady=(px(8), 0))
+        # 선택한 커밋 상세 카드
+        card, detail_frame = make_card(body, (px(14), px(10), px(14), px(12)))
+        card.grid(row=3, column=0, sticky=tk.NSEW, pady=(px(10), 0))
         detail_frame.columnconfigure(0, weight=1)
-        detail_frame.rowconfigure(0, weight=1)
+        detail_frame.rowconfigure(1, weight=1)
         body.rowconfigure(3, weight=2)
+        ttk.Label(detail_frame, text="선택한 커밋", style='CardTitle.TLabel').grid(row=0, column=0, sticky=tk.W, pady=(0, px(6)))
         self.text_detail = tk.Text(detail_frame, height=7, wrap=tk.NONE, state=tk.DISABLED,
-                                   font=(app.font_family, 9), relief=tk.FLAT, borderwidth=0,
-                                   background='#ffffff', padx=px(6), pady=px(4))
-        self.text_detail.grid(row=0, column=0, sticky=tk.NSEW)
+                                   font=(fam, 9), relief=tk.FLAT, borderwidth=0, highlightthickness=0,
+                                   background=C['soft'], foreground=C['text'], padx=px(10), pady=px(8))
+        self.text_detail.grid(row=1, column=0, sticky=tk.NSEW)
+        self.text_detail.tag_configure('head', font=(fam, 9, 'bold'), foreground=C['accent_text'])
+        self.text_detail.tag_configure('path', foreground=C['sub'])
         detail_scroll = ttk.Scrollbar(detail_frame, command=self.text_detail.yview)
-        detail_scroll.grid(row=0, column=1, sticky=tk.NS)
+        detail_scroll.grid(row=1, column=1, sticky=tk.NS)
         self.text_detail['yscrollcommand'] = detail_scroll.set
 
         # 추출 / 닫기
         bottom = ttk.Frame(body)
-        bottom.grid(row=4, column=0, sticky=tk.EW, pady=(px(10), 0))
+        bottom.grid(row=4, column=0, sticky=tk.EW, pady=(px(12), 0))
         ttk.Button(bottom, text="닫기", command=self.win.destroy).pack(side=tk.RIGHT)
         self.btn_extract = ttk.Button(bottom, text="체크한 0건 추출", style='Run.TButton',
                                       command=self.extract_checked, state=tk.DISABLED)
-        self.btn_extract.pack(side=tk.RIGHT, padx=(0, px(6)))
+        self.btn_extract.pack(side=tk.RIGHT, padx=(0, px(8)))
+        ttk.Label(bottom, text="체크 칸 클릭 · 스페이스 · 더블클릭으로 체크", style='Status.TLabel').pack(side=tk.LEFT)
 
         self.win.bind('<Escape>', lambda e: self.win.destroy())
+        set_dark_titlebar(self.win)
         self.win.grab_set()
         self.query()
 
     def _set_status(self, text, error=False):
-        self.label_status.config(text=text, foreground='#c62828' if error else '')
+        self.label_status.config(text=text, foreground=C['error'] if error else '')
 
     def _update_count(self):
         k = len(self.checked)
@@ -351,9 +459,9 @@ class HistoryDialog:
             self._set_status(error, error=True)
             self.btn_extract.config(text="체크한 0건 추출", state=tk.DISABLED)
             return
-        for c in self.commits:
+        for index, c in enumerate(self.commits):
             first_line = c['message'].strip().splitlines()[0] if c['message'].strip() else ''
-            self.tree.insert('', tk.END, iid=str(c['revision']), values=(
+            self.tree.insert('', tk.END, iid=str(c['revision']), tags=('odd',) if index % 2 else (), values=(
                 self.UNCHECKED, c['revision'], c['time'].strftime('%m-%d %H:%M'),
                 c['author'], first_line, len(c['paths'])))
         if self.commits:
@@ -370,13 +478,20 @@ class HistoryDialog:
             self.checked.discard(rev)
         else:
             self.checked.add(rev)
-        self.tree.set(iid, 'check', self.CHECKED if rev in self.checked else self.UNCHECKED)
+        self._paint_row(iid)
         self._update_count()
+
+    def _paint_row(self, iid):
+        """체크 표시와 줄 색(체크된 줄은 파란 글씨)을 맞춘다"""
+        on = int(iid) in self.checked
+        self.tree.set(iid, 'check', self.CHECKED if on else self.UNCHECKED)
+        tags = [t for t in self.tree.item(iid, 'tags') if t != 'on']
+        self.tree.item(iid, tags=tags + ['on'] if on else tags)
 
     def _set_all(self, on):
         self.checked = {c['revision'] for c in self.commits} if on else set()
         for iid in self.tree.get_children():
-            self.tree.set(iid, 'check', self.CHECKED if on else self.UNCHECKED)
+            self._paint_row(iid)
         if self.commits:
             self._update_count()
 
@@ -392,14 +507,14 @@ class HistoryDialog:
     def _show_detail(self):
         selected = self.tree.selection()
         commit = next((c for c in self.commits if selected and str(c['revision']) == selected[0]), None)
-        lines = []
-        if commit:
-            lines = [f"r{commit['revision']} · {commit['author']} · {commit['time'].strftime('%Y-%m-%d %H:%M:%S')}",
-                     commit['message'].strip(), ""]
-            lines += [f"  {action} {path}" for action, path in commit['paths']]
         self.text_detail.config(state=tk.NORMAL)
         self.text_detail.delete('1.0', tk.END)
-        self.text_detail.insert('1.0', "\n".join(lines))
+        if commit:
+            self.text_detail.insert(tk.END, f"r{commit['revision']}  ·  {commit['author']}  ·  "
+                                            f"{commit['time'].strftime('%Y-%m-%d %H:%M:%S')}\n", 'head')
+            self.text_detail.insert(tk.END, commit['message'].strip() + "\n\n")
+            for action, path in commit['paths']:
+                self.text_detail.insert(tk.END, f"  {action}  {path}\n", 'path')
         self.text_detail.config(state=tk.DISABLED)
 
     def extract_checked(self):
@@ -420,8 +535,8 @@ class SVNExtractorApp:
 
         # 고해상도 화면에서도 같은 비율로 보이도록 픽셀 값을 DPI 배율로 키운다
         self.scale = max(1.0, root.winfo_fpixels('1i') / 96.0)
-        self.root.geometry(f"{self.px(760)}x{self.px(720)}")
-        self.root.minsize(self.px(620), self.px(560))
+        self.root.geometry(f"{self.px(860)}x{self.px(860)}")
+        self.root.minsize(self.px(700), self.px(680))
 
         self._cancel_event = threading.Event()
         self._log_lines = []
@@ -430,6 +545,7 @@ class SVNExtractorApp:
 
         self.setup_style()
         self.create_widgets()
+        set_dark_titlebar(self.root)
         self.load_config()
         self.entry_revision.focus_set()
 
@@ -442,34 +558,115 @@ class SVNExtractorApp:
                 tkfont.nametofont(name).configure(family='Malgun Gothic', size=10)
         family = tkfont.nametofont('TkDefaultFont').cget('family')
         self.font_family = family
+        px = self.px
+        self.root.configure(background=C['bg'])
 
         style = ttk.Style(self.root)
-        style.configure('Title.TLabel', font=(family, 14, 'bold'))
-        style.configure('Sub.TLabel', foreground='#6b7280')
-        style.configure('Hint.TLabel', foreground='#6b7280', font=(family, 9))
-        style.configure('FilterOn.TLabel', foreground='#b45309', font=(family, 9, 'bold'))
-        style.configure('Status.TLabel', foreground='#374151')
-        style.configure('Summary.TLabel', font=(family, 10, 'bold'))
-        style.configure('Run.TButton', font=(family, 10, 'bold'), padding=(self.px(20), self.px(5)))
-        style.configure('TLabelframe.Label', font=(family, 10, 'bold'))
+        style.theme_use('clam')  # 색을 마음대로 바꿀 수 있는 테마
+        style.configure('.', background=C['bg'], foreground=C['text'], font=(family, 10),
+                        bordercolor=C['border'], focuscolor=C['accent'], troughcolor=C['soft'])
+        style.configure('Card.TFrame', background=C['card'])
+        style.configure('Header.TFrame', background=C['header'])
+        style.configure('Card.TLabel', background=C['card'])
+        style.configure('CardTitle.TLabel', background=C['card'], font=(family, 11, 'bold'))
+        style.configure('Field.TLabel', background=C['card'], foreground=C['sub'], font=(family, 9, 'bold'))
+        style.configure('Hint.TLabel', background=C['card'], foreground=C['muted'], font=(family, 9))
+        style.configure('FilterOn.TLabel', background=C['card'], foreground=C['warn'], font=(family, 9, 'bold'))
+        style.configure('Status.TLabel', foreground=C['sub'], font=(family, 9))
+        style.configure('HeaderTitle.TLabel', background=C['header'], foreground='#ffffff', font=(family, 15, 'bold'))
+        style.configure('HeaderSub.TLabel', background=C['header'], foreground=C['header_sub'], font=(family, 9))
+        style.configure('HeaderBadge.TLabel', background=C['header'], foreground=C['header_accent'], font=(family, 9, 'bold'))
+
+        # 입력칸: 포커스를 받으면 테두리가 파랗게
+        style.configure('TEntry', fieldbackground=C['field'], foreground=C['text'], bordercolor=C['field_border'],
+                        lightcolor=C['field'], darkcolor=C['field'], insertcolor=C['text'],
+                        selectbackground=C['accent'], selectforeground='#ffffff', padding=(px(8), px(5)))
+        style.map('TEntry', bordercolor=[('focus', C['accent'])], lightcolor=[('focus', C['accent_soft'])])
+
+        def button(name, bg, fg, hover, border=None, font=None, pad=(14, 6)):
+            style.configure(name, background=bg, foreground=fg, bordercolor=border or bg, lightcolor=bg, darkcolor=bg,
+                            focuscolor=bg, focusthickness=0, padding=(px(pad[0]), px(pad[1])),
+                            font=font or (family, 10), anchor=tk.CENTER)
+            style.map(name,
+                      background=[('disabled', C['border']), ('pressed', hover), ('active', hover)],
+                      lightcolor=[('disabled', C['border']), ('active', hover)],
+                      darkcolor=[('disabled', C['border']), ('active', hover)],
+                      bordercolor=[('disabled', C['border'])],
+                      foreground=[('disabled', C['muted'])])
+
+        button('TButton', C['soft'], C['text'], C['border'], border=C['field_border'])
+        button('Small.TButton', C['soft'], C['text'], C['border'], border=C['field_border'], font=(family, 9), pad=(10, 3))
+        button('Primary.TButton', C['accent'], '#ffffff', C['accent_hover'], font=(family, 10, 'bold'))
+        button('Run.TButton', C['accent'], '#ffffff', C['accent_hover'], font=(family, 10, 'bold'), pad=(26, 8))
+        button('Cancel.TButton', C['error'], '#ffffff', C['error_hover'], font=(family, 10, 'bold'), pad=(26, 8))
+        button('Chip.TButton', C['accent_soft'], C['accent_text'], C['accent_soft_hover'], font=(family, 9, 'bold'), pad=(12, 4))
+        style.configure('TSeparator', background=C['border'])
+
+        self._check_images = (self._make_check_image(False), self._make_check_image(True))
+        style.element_create('Check.indicator', 'image', self._check_images[0],
+                             ('selected', self._check_images[1]), sticky='w')
+        style.layout('TCheckbutton', [('Checkbutton.padding', {'sticky': 'nswe', 'children': [
+            ('Check.indicator', {'side': 'left', 'sticky': ''}),
+            ('Checkbutton.label', {'side': 'left', 'sticky': 'nswe'})]})])
+        style.configure('TCheckbutton', background=C['card'], focuscolor=C['card'])
+        style.map('TCheckbutton', background=[('active', C['card'])])
+
+        for orient in ('Vertical', 'Horizontal'):
+            style.configure(f'{orient}.TScrollbar', background=C['field_border'], troughcolor=C['card'], bordercolor=C['card'],
+                            lightcolor=C['field_border'], darkcolor=C['field_border'], arrowcolor=C['sub'], gripcount=0)
+            style.map(f'{orient}.TScrollbar', background=[('active', C['muted'])])
+        style.configure('Dark.Vertical.TScrollbar', background='#334155', troughcolor=C['console'],
+                        bordercolor=C['console'], lightcolor='#334155', darkcolor='#334155', arrowcolor=C['muted'])
+        style.map('Dark.Vertical.TScrollbar', background=[('active', '#475569')])
+
+        style.configure('History.Treeview', background=C['card'], fieldbackground=C['card'], foreground=C['text'],
+                        bordercolor=C['card'], lightcolor=C['card'], darkcolor=C['card'], rowheight=px(28))
+        style.map('History.Treeview', background=[('selected', C['accent_soft'])], foreground=[('selected', C['text'])])
+        style.configure('History.Treeview.Heading', background=C['soft'], foreground=C['sub'], font=(family, 9, 'bold'),
+                        bordercolor=C['border'], lightcolor=C['soft'], darkcolor=C['soft'], relief=tk.FLAT,
+                        padding=(px(6), px(6)))
+        style.map('History.Treeview.Heading', background=[('active', C['border'])])
+
+    def _make_check_image(self, checked):
+        """체크박스 그림 (오른쪽에 글자와의 간격만큼 투명 여백)"""
+        size, gap = self.px(16), self.px(8)
+        img = tk.PhotoImage(width=size + gap, height=size)
+        img.put(C['accent'] if checked else C['field_border'], to=(0, 0, size, size))
+        img.put(C['accent'] if checked else C['field'], to=(1, 1, size - 1, size - 1))
+        if checked:
+            pen = max(2, size // 8)
+            points = [(0.24, 0.52), (0.43, 0.71), (0.78, 0.31)]
+            for (x1, y1), (x2, y2) in zip(points, points[1:]):
+                steps = size * 2
+                for i in range(steps + 1):
+                    x = int((x1 + (x2 - x1) * i / steps) * size)
+                    y = int((y1 + (y2 - y1) * i / steps) * size)
+                    img.put('#ffffff', to=(x, y, min(size - 1, x + pen), min(size - 1, y + pen)))
+        return img
 
     def create_widgets(self):
         px = self.px
-        main = ttk.Frame(self.root, padding=(px(18), px(14), px(18), px(12)))
+
+        # 머리 띠
+        header = ttk.Frame(self.root, style='Header.TFrame', padding=(px(24), px(16), px(24), px(16)))
+        header.pack(fill=tk.X)
+        title_row = ttk.Frame(header, style='Header.TFrame')
+        title_row.pack(fill=tk.X)
+        ttk.Label(title_row, text="SVN 커밋 파일 추출", style='HeaderTitle.TLabel').pack(side=tk.LEFT)
+        ttk.Label(title_row, text="WORKING COPY → 배포 폴더", style='HeaderBadge.TLabel').pack(side=tk.RIGHT)
+        ttk.Label(header, text="리비전에서 바뀐 파일을 Working Copy에서 찾아 배포용 폴더로 모읍니다.",
+                  style='HeaderSub.TLabel').pack(anchor=tk.W, pady=(px(4), 0))
+
+        main = ttk.Frame(self.root, padding=(px(20), px(16), px(20), px(16)))
         main.pack(fill=tk.BOTH, expand=True)
         main.columnconfigure(0, weight=1)
 
-        # 머리글
-        header = ttk.Frame(main)
-        header.grid(row=0, column=0, sticky=tk.EW)
-        ttk.Label(header, text="SVN 커밋 파일 추출", style='Title.TLabel').pack(anchor=tk.W)
-        ttk.Label(header, text="리비전에서 바뀐 파일을 Working Copy에서 찾아 배포용 폴더로 모읍니다.",
-                  style='Sub.TLabel').pack(anchor=tk.W, pady=(px(2), 0))
-
-        # 작업 설정
-        settings = ttk.LabelFrame(main, text=" 작업 설정 ", padding=(px(12), px(8), px(12), px(10)))
-        settings.grid(row=1, column=0, sticky=tk.EW, pady=(px(12), 0))
+        # 작업 설정 카드
+        card, settings = make_card(main, (px(18), px(14), px(18), px(14)))
+        card.grid(row=0, column=0, sticky=tk.EW)
         settings.columnconfigure(1, weight=1)
+        ttk.Label(settings, text="작업 설정", style='CardTitle.TLabel').grid(
+            row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, px(8)))
 
         self.var_project_path = tk.StringVar()
         self.var_revision = tk.StringVar()
@@ -477,82 +674,125 @@ class SVNExtractorApp:
         self.var_extract_class = tk.BooleanVar(value=True)
         self.var_filter = tk.StringVar()
 
-        ttk.Label(settings, text="프로젝트 경로").grid(row=0, column=0, sticky=tk.W, padx=(0, px(10)), pady=px(4))
-        ttk.Entry(settings, textvariable=self.var_project_path).grid(row=0, column=1, sticky=tk.EW, pady=px(4))
-        ttk.Button(settings, text="찾아보기", command=self.browse_project_path).grid(row=0, column=2, padx=(px(6), 0))
+        def field_label(row, text):
+            ttk.Label(settings, text=text, style='Field.TLabel').grid(
+                row=row, column=0, sticky=tk.W, padx=(0, px(16)), pady=(px(5), 0))
 
-        ttk.Label(settings, text="리비전").grid(row=1, column=0, sticky=tk.W, padx=(0, px(10)), pady=(px(4), 0))
+        def side_button(row, text, command, style='TButton'):
+            ttk.Button(settings, text=text, command=command, style=style, width=8).grid(
+                row=row, column=2, sticky=tk.EW, padx=(px(8), 0), pady=(px(5), 0))
+
+        field_label(1, "프로젝트 경로")
+        ttk.Entry(settings, textvariable=self.var_project_path).grid(row=1, column=1, sticky=tk.EW, pady=(px(5), 0))
+        side_button(1, "찾아보기", self.browse_project_path)
+
+        field_label(2, "리비전")
         self.entry_revision = ttk.Entry(settings, textvariable=self.var_revision)
-        self.entry_revision.grid(row=1, column=1, sticky=tk.EW, pady=(px(4), 0))
+        self.entry_revision.grid(row=2, column=1, sticky=tk.EW, pady=(px(5), 0))
         self.entry_revision.bind('<Return>', lambda e: self.on_run_key())
-        ttk.Button(settings, text="히스토리", command=self.open_history).grid(row=1, column=2, padx=(px(6), 0), pady=(px(4), 0))
-        ttk.Label(settings, text="예) 27376   ·   범위 27376:27387   ·   여러 개 27376,27387",
-                  style='Hint.TLabel').grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=(px(2), px(4)))
+        side_button(2, "히스토리", self.open_history, style='Chip.TButton')
+        ttk.Label(settings, text="예) 27376   ·   범위 27376:27387   ·   여러 개 27376,27387   ·   모르면 히스토리에서 고르기",
+                  style='Hint.TLabel').grid(row=3, column=1, columnspan=2, sticky=tk.W, pady=(px(3), px(4)))
 
-        ttk.Label(settings, text="파일 필터").grid(row=3, column=0, sticky=tk.W, padx=(0, px(10)), pady=(px(4), 0))
+        field_label(4, "파일 필터")
         entry_filter = ttk.Entry(settings, textvariable=self.var_filter)
-        entry_filter.grid(row=3, column=1, sticky=tk.EW, pady=(px(4), 0))
+        entry_filter.grid(row=4, column=1, sticky=tk.EW, pady=(px(5), 0))
         entry_filter.bind('<Return>', lambda e: self.on_run_key())
-        ttk.Button(settings, text="지우기", command=lambda: self.var_filter.set("")).grid(row=3, column=2, padx=(px(6), 0))
+        side_button(4, "지우기", lambda: self.var_filter.set(""))
         self.label_filter_hint = ttk.Label(settings, text=FILTER_HINT, style='Hint.TLabel')
-        self.label_filter_hint.grid(row=4, column=1, columnspan=2, sticky=tk.W, pady=(px(2), px(4)))
+        self.label_filter_hint.grid(row=5, column=1, columnspan=2, sticky=tk.W, pady=(px(3), px(4)))
         self.var_filter.trace_add('write', lambda *args: self._update_filter_hint())
 
-        ttk.Label(settings, text="저장 위치").grid(row=5, column=0, sticky=tk.W, padx=(0, px(10)), pady=px(4))
-        ttk.Entry(settings, textvariable=self.var_target_path).grid(row=5, column=1, sticky=tk.EW, pady=px(4))
-        ttk.Button(settings, text="찾아보기", command=self.browse_target_path).grid(row=5, column=2, padx=(px(6), 0))
+        field_label(6, "저장 위치")
+        ttk.Entry(settings, textvariable=self.var_target_path).grid(row=6, column=1, sticky=tk.EW, pady=(px(5), 0))
+        side_button(6, "찾아보기", self.browse_target_path)
 
+        ttk.Separator(settings).grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(px(12), px(10)))
         ttk.Checkbutton(settings, text="WEB-INF/classes 결과물(.class, XML·properties 등 리소스)도 함께 추출",
-                        variable=self.var_extract_class).grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=(px(8), 0))
+                        variable=self.var_extract_class).grid(row=8, column=0, columnspan=3, sticky=tk.W)
 
         # 실행 / 결과 폴더 / 진행 상태
         actions = ttk.Frame(main)
-        actions.grid(row=2, column=0, sticky=tk.EW, pady=(px(12), 0))
+        actions.grid(row=1, column=0, sticky=tk.EW, pady=(px(14), 0))
         actions.columnconfigure(2, weight=1)
-
         self.btn_run = ttk.Button(actions, text="실행", style='Run.TButton', command=self.run_extraction_thread)
         self.btn_run.grid(row=0, column=0)
         self.btn_open = ttk.Button(actions, text="결과 폴더 열기", command=self.open_last_folder, state=tk.DISABLED)
-        self.btn_open.grid(row=0, column=1, padx=(px(8), 0))
+        self.btn_open.grid(row=0, column=1, padx=(px(8), 0), sticky=tk.NS)
         self.var_status = tk.StringVar(value="대기 중")
         ttk.Label(actions, textvariable=self.var_status, style='Status.TLabel', anchor=tk.E).grid(
             row=0, column=2, sticky=tk.EW, padx=(px(12), 0))
 
-        self.progress = ttk.Progressbar(main, mode='determinate')
-        self.progress.grid(row=3, column=0, sticky=tk.EW, pady=(px(8), 0))
+        self.progress = ThinProgress(main, height=px(5))
+        self.progress.grid(row=2, column=0, sticky=tk.EW, pady=(px(12), 0))
 
-        # 진행 로그
-        log_frame = ttk.LabelFrame(main, text=" 진행 로그 ", padding=px(6))
-        log_frame.grid(row=4, column=0, sticky=tk.NSEW, pady=(px(10), 0))
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-        main.rowconfigure(4, weight=1)
+        # 진행 로그 카드 (어두운 콘솔)
+        card, log_card = make_card(main, (px(14), px(10), px(14), px(14)))
+        card.grid(row=3, column=0, sticky=tk.NSEW, pady=(px(12), 0))
+        main.rowconfigure(3, weight=1)
+        log_card.columnconfigure(0, weight=1)
+        log_card.rowconfigure(1, weight=1)
+        ttk.Label(log_card, text="진행 로그", style='CardTitle.TLabel').grid(row=0, column=0, sticky=tk.W)
+        ttk.Label(log_card, text="Ctrl+A 전체 선택 · Ctrl+C 복사", style='Hint.TLabel').grid(row=0, column=0, sticky=tk.E)
 
+        console = tk.Frame(log_card, background=C['console'])
+        console.grid(row=1, column=0, sticky=tk.NSEW, pady=(px(8), 0))
+        console.columnconfigure(0, weight=1)
+        console.rowconfigure(0, weight=1)
         self.text_log = tk.Text(
-            log_frame, height=12, wrap=tk.WORD, state=tk.DISABLED,
-            font=(self.font_family, 9), relief=tk.FLAT, borderwidth=0,
-            background='#ffffff', foreground='#1f2937', selectbackground='#cfe3ff', selectforeground='#111827',
-            padx=px(8), pady=px(6), spacing1=px(1), spacing3=px(1)
+            console, height=10, wrap=tk.WORD, state=tk.DISABLED,
+            font=(self.font_family, 9), relief=tk.FLAT, borderwidth=0, highlightthickness=0,
+            background=C['console'], foreground=C['console_text'], insertbackground=C['console_text'],
+            selectbackground=C['console_select'], selectforeground='#ffffff',
+            padx=px(12), pady=px(10), spacing1=px(2), spacing3=px(2)
         )
         self.text_log.grid(row=0, column=0, sticky=tk.NSEW)
-        scrollbar = ttk.Scrollbar(log_frame, command=self.text_log.yview)
+        scrollbar = ttk.Scrollbar(console, command=self.text_log.yview, style='Dark.Vertical.TScrollbar')
         scrollbar.grid(row=0, column=1, sticky=tk.NS)
         self.text_log['yscrollcommand'] = scrollbar.set
 
-        self.text_log.tag_configure('error', foreground='#c62828')
-        self.text_log.tag_configure('warn', foreground='#b45309')
-        self.text_log.tag_configure('extra', foreground='#1d4ed8')
-        self.text_log.tag_configure('skip', foreground='#6b7280')
-        self.text_log.tag_configure('done', foreground='#15803d', font=(self.font_family, 9, 'bold'))
+        for tag, color in LOG_TAG_COLORS.items():
+            self.text_log.tag_configure(tag, foreground=color)
+        self.text_log.tag_configure('done', font=(self.font_family, 9, 'bold'))
         # 읽기 전용 상태에서도 클릭하면 포커스를 받아 Ctrl+C / Ctrl+A 가 동작하도록
         self.text_log.bind('<1>', lambda e: self.text_log.focus_set(), add='+')
         self.text_log.bind('<Control-a>', self._select_all_log)
         self.text_log.bind('<Control-A>', self._select_all_log)
 
-        # 결과 요약
-        self.var_summary = tk.StringVar(value="")
-        self.label_summary = ttk.Label(main, textvariable=self.var_summary, style='Summary.TLabel')
-        self.label_summary.grid(row=5, column=0, sticky=tk.W, pady=(px(8), 0))
+        # 결과 요약 (작업이 끝나면 숫자 카드로 채운다)
+        self.summary_frame = ttk.Frame(main)
+        self.summary_frame.grid(row=4, column=0, sticky=tk.EW, pady=(px(12), 0))
+
+    def _clear_summary(self):
+        for child in self.summary_frame.winfo_children():
+            child.destroy()
+        for col in range(8):
+            self.summary_frame.columnconfigure(col, weight=0)
+
+    def _show_summary(self, result, cancelled):
+        """결과 요약을 숫자 카드로 보여 준다"""
+        self._clear_summary()
+        px, fam = self.px, self.font_family
+        checks = result.check_count()
+        items = [("총 추출", len(result.copied) + result.extra_count, C['accent']),
+                 ("원본", len(result.copied), C['text']),
+                 ("WEB-INF", result.extra_count, C['text']),
+                 ("삭제", len(result.deleted), C['error'] if result.deleted else C['text'])]
+        if result.filtered_out:
+            items.append(("필터 제외", len(result.filtered_out), C['sub']))
+        items.append(("확인 필요", checks, C['warn'] if checks else C['ok']))
+        if cancelled:
+            items.insert(0, ("상태", "취소됨", C['warn']))
+        for col, (label, value, color) in enumerate(items):
+            chip = tk.Frame(self.summary_frame, background=C['card'], highlightthickness=1,
+                            highlightbackground=C['border'])
+            chip.grid(row=0, column=col, sticky=tk.EW, padx=(0 if col == 0 else px(8), 0))
+            self.summary_frame.columnconfigure(col, weight=1, uniform='summary')
+            tk.Frame(chip, background=C['border'] if color == C['text'] else color, height=px(3)).pack(fill=tk.X)
+            tk.Label(chip, text=str(value), background=C['card'], foreground=color,
+                     font=(fam, 15, 'bold')).pack(anchor=tk.W, padx=px(12), pady=(px(4), 0))
+            tk.Label(chip, text=label, background=C['card'], foreground=C['sub'],
+                     font=(fam, 9)).pack(anchor=tk.W, padx=px(12), pady=(0, px(8)))
 
     def _update_filter_hint(self):
         """필터가 걸려 있으면 실제로 해석한 패턴을 눈에 띄게 보여 준다 (설정이 기억되므로 잊지 않도록)"""
@@ -667,9 +907,9 @@ class SVNExtractorApp:
         """실행 상태에 따라 버튼 텍스트/커맨드 전환"""
         self._running = running
         if running:
-            self.btn_run.config(text="취소", command=self._request_cancel, state=tk.NORMAL)
+            self.btn_run.config(text="취소", style='Cancel.TButton', command=self._request_cancel, state=tk.NORMAL)
         else:
-            self.btn_run.config(text="실행", command=self.run_extraction_thread, state=tk.NORMAL)
+            self.btn_run.config(text="실행", style='Run.TButton', command=self.run_extraction_thread, state=tk.NORMAL)
 
     def on_run_key(self):
         if not getattr(self, '_running', False):
@@ -677,20 +917,29 @@ class SVNExtractorApp:
 
     def show_done_dialog(self, target_path, result):
         """완료 다이얼로그 — 닫기 / 폴더 열기 버튼 제공. 확인할 항목이 있으면 경고로 표시"""
-        px = self.px
+        px, fam = self.px, self.font_family
         dlg = tk.Toplevel(self.root)
         dlg.transient(self.root)
         dlg.resizable(False, False)
+        dlg.configure(background=C['card'])
 
         total = len(result.copied) + result.extra_count
-        body = ttk.Frame(dlg, padding=(px(24), px(18), px(24), px(10)))
+        warn = bool(result.check_count())
+        color = C['warn'] if warn else C['ok']
+        tk.Frame(dlg, background=color, height=px(4)).pack(fill=tk.X)
+        body = ttk.Frame(dlg, style='Card.TFrame', padding=(px(24), px(20), px(28), px(12)))
         body.pack(fill=tk.BOTH)
 
-        if result.check_count():
+        size = px(40)
+        icon = tk.Canvas(body, width=size, height=size, background=C['card'], highlightthickness=0)
+        icon.create_oval(1, 1, size - 1, size - 1, fill=color, outline=color)
+        icon.create_text(size // 2, size // 2, text="!" if warn else "✓", fill='#ffffff', font=(fam, 16, 'bold'))
+        icon.grid(row=0, column=0, rowspan=2, sticky=tk.N, padx=(0, px(16)))
+
+        if warn:
             dlg.title("확인 필요")
             self.root.bell()
-            ttk.Label(body, text="추출은 끝났지만 확인이 필요한 파일이 있습니다.",
-                      font=(self.font_family, 11, 'bold'), foreground='#b45309').pack(anchor=tk.W)
+            title = "추출은 끝났지만 확인이 필요한 파일이 있습니다."
             lines = [f"총 {total}개 생성"]
             for label, items in (("가져오지 못한 파일", result.missing),
                                  ("커밋되지 않은 로컬 변경", result.local_changed),
@@ -700,27 +949,30 @@ class SVNExtractorApp:
                     lines.append(f"· {label}: {len(items)}개")
         else:
             dlg.title("완료")
-            ttk.Label(body, text="파일 추출이 완료되었습니다.",
-                      font=(self.font_family, 11, 'bold'), foreground='#15803d').pack(anchor=tk.W)
+            title = "파일 추출이 완료되었습니다."
             lines = [f"총 {total}개 생성"]
         if result.deleted:
             lines.append(f"· 삭제된 파일 {len(result.deleted)}개 — 서버에서도 지워야 합니다.")
         if result.filtered_out:
             lines.append(f"· 파일 필터로 제외: {len(result.filtered_out)}개")
-        if result.check_count() or result.deleted:
+        if warn or result.deleted:
             lines.append(f"\n자세한 내용은 로그 또는 {MANIFEST_NAME} 파일을 확인해 주세요.")
 
-        ttk.Label(body, text="\n".join(lines), justify=tk.LEFT).pack(anchor=tk.W, pady=(px(8), 0))
-        ttk.Label(body, text=f"추출 폴더: {target_path}", style='Hint.TLabel',
-                  wraplength=px(460), justify=tk.LEFT).pack(anchor=tk.W, pady=(px(10), 0))
+        ttk.Label(body, text=title, style='Card.TLabel', font=(fam, 12, 'bold'),
+                  foreground=color).grid(row=0, column=1, sticky=tk.W)
+        ttk.Label(body, text="\n".join(lines), style='Card.TLabel', justify=tk.LEFT).grid(
+            row=1, column=1, sticky=tk.W, pady=(px(8), 0))
+        ttk.Label(body, text=f"추출 폴더  {target_path}", style='Hint.TLabel',
+                  wraplength=px(460), justify=tk.LEFT).grid(row=2, column=1, sticky=tk.W, pady=(px(12), 0))
 
-        btn_frame = ttk.Frame(dlg, padding=(px(24), px(4), px(24), px(16)))
+        btn_frame = ttk.Frame(dlg, style='Card.TFrame', padding=(px(24), px(6), px(24), px(18)))
         btn_frame.pack(fill=tk.X)
         ttk.Button(btn_frame, text="닫기", command=dlg.destroy).pack(side=tk.RIGHT)
-        ttk.Button(btn_frame, text="폴더 열기",
-                   command=lambda: (self.open_folder(target_path), dlg.destroy())).pack(side=tk.RIGHT, padx=(0, px(6)))
+        ttk.Button(btn_frame, text="폴더 열기", style='Primary.TButton',
+                   command=lambda: (self.open_folder(target_path), dlg.destroy())).pack(side=tk.RIGHT, padx=(0, px(8)))
 
         dlg.bind('<Escape>', lambda e: dlg.destroy())
+        set_dark_titlebar(dlg)
         dlg.update_idletasks()
         x = self.root.winfo_x() + (self.root.winfo_width() - dlg.winfo_width()) // 2
         y = self.root.winfo_y() + (self.root.winfo_height() - dlg.winfo_height()) // 3
@@ -755,8 +1007,7 @@ class SVNExtractorApp:
         self._cancel_event.clear()
         self._set_running(True)
         self._log_lines = []
-        self.var_summary.set("")
-        self.label_summary.config(foreground='')
+        self._clear_summary()
         self.btn_open.config(state=tk.DISABLED)
         self.progress['value'] = 0
 
@@ -985,15 +1236,7 @@ class SVNExtractorApp:
         """작업 종료 후 요약 줄·버튼·완료 창 처리 (메인 스레드)"""
         self._last_target_path = target_path
         self.btn_open.config(state=tk.NORMAL)
-        total = len(result.copied) + result.extra_count
-        parts = [f"원본 {len(result.copied)}", f"WEB-INF {result.extra_count}", f"삭제 {len(result.deleted)}"]
-        if result.filtered_out:
-            parts.append(f"필터 제외 {len(result.filtered_out)}")
-        checks = result.check_count()
-        parts.append(f"확인 필요 {checks}")
-        prefix = "취소됨 — " if cancelled else f"총 {total}개 추출 — "
-        self.var_summary.set(prefix + "  ·  ".join(parts))
-        self.label_summary.config(foreground='#b45309' if checks or cancelled else '#15803d')
+        self._show_summary(result, cancelled)
         if not cancelled:
             self.show_done_dialog(target_path, result)
 
