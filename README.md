@@ -36,13 +36,14 @@ python svn_extractor.py
 
 > 스크립트와 같은 위치에 `bin/svn.exe`가 있으면 우선 사용, 없으면 시스템 PATH의 `svn`으로 폴백.
 
-### 단일 EXE로 패키징 (PyInstaller)
+### 폴더형으로 패키징 (PyInstaller)
 
 ```bash
-pyinstaller --noconfirm --onefile --windowed --add-data "bin;bin" svn_extractor.py
+pyinstaller --noconfirm svn_extractor.spec
 ```
 
-빌드된 EXE는 `dist/svn_extractor.exe`에 생성된다.
+`dist/svn_extractor/` 폴더(`svn_extractor.exe` + `_internal/`)가 생성된다. 배포는 이 폴더째로 한다.
+스펙 파일은 폴더형(onedir)으로 빌드하고 `bin/` 중 svn 실행에 필요한 파일만 넣는다. 실행할 때 임시 폴더에 풀지 않아 창이 약 0.5초 만에 뜬다(파일 하나 방식은 2~3초).
 
 ## 사용 방법
 

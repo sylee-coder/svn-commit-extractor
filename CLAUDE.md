@@ -16,10 +16,10 @@ Java 기반 웹 프로젝트의 배포 작업을 지원하기 위해, `.java` �
 
 00_Completion/SVN 소스 추출기/
   svn_extractor.py          # 배포된 완성본 소스
-  svn_extractor.spec        # PyInstaller 스펙 파일
+  svn_extractor.spec        # PyInstaller 스펙 파일 (폴더형 + bin 중 svn 필요 파일만)
   bin/                      # TortoiseSVN 바이너리 묶음 (svn.exe 포함)
   build/                    # PyInstaller 빌드 중간 산출물
-  dist/                     # 최종 단일 EXE 출력 위치
+  dist/                     # 배포 폴더(svn_extractor/), 사용설명서.txt, 배포 zip
   실행파일 만들기.txt        # 빌드 명령어 메모
 ```
 
@@ -32,16 +32,15 @@ python svn_extractor.py
 ```
 > `bin/svn.exe`가 스크립트와 같은 위치에 없으면 시스템 PATH의 `svn`으로 폴백한다.
 
-### 단일 EXE 패키징 (Windows에서 실행)
+### 폴더형 패키징 (Windows Python에서 실행)
 ```bash
 cd "00_Completion/SVN 소스 추출기"
-pyinstaller --noconfirm --onefile --windowed --add-data "bin;bin" "svn_extractor.py"
+pyinstaller --noconfirm svn_extractor.spec
 ```
-또는 기존 스펙 파일 사용:
-```bash
-pyinstaller svn_extractor.spec
-```
-최종 EXE는 `dist/svn_extractor.exe`에 생성된다.
+결과는 `dist/svn_extractor/` 폴더(`svn_extractor.exe` + `_internal/`)이고, frozen 환경의 `sys._MEIPASS`는 `_internal`을 가리킨다.
+- **폴더형(onedir)을 쓰는 이유:** 파일 하나(`--onefile`)는 실행할 때마다 임시 폴더에 풀어 시작이 2~3초 걸리고, 폴더형은 약 0.5초다. `\\wsl.localhost` 위치에서 실행하면 어느 쪽이든 몇 초 더 걸린다.
+- **bin 줄이기:** `bin/` 49MB 중 `svn.exe` + `libsvn_tsvn/libapr_tsvn/libaprutil_tsvn/intl3_tsvn/libsasl.dll` + `sasl*.dll` + `TortoisePlink.exe`만 spec에서 골라 넣는다(`objdump -p`로 svn.exe의 DLL 의존을 확인함).
+- **배포 zip:** 최상위에 `SVN 커밋 파일 자동 추출 프로그램/` 폴더를 두고, exe·`_internal`·사용설명서를 넣는다. `svn_extractor_config.json`(개인 설정)은 넣지 않는다.
 
 ## 핵심 로직 흐름
 
