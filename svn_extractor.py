@@ -485,6 +485,7 @@ class SVNExtractorApp:
         self.entry_revision = ttk.Entry(settings, textvariable=self.var_revision)
         self.entry_revision.grid(row=1, column=1, sticky=tk.EW, pady=(px(4), 0))
         self.entry_revision.bind('<Return>', lambda e: self.on_run_key())
+        ttk.Button(settings, text="히스토리", command=self.open_history).grid(row=1, column=2, padx=(px(6), 0), pady=(px(4), 0))
         ttk.Label(settings, text="예) 27376   ·   범위 27376:27387   ·   여러 개 27376,27387",
                   style='Hint.TLabel').grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=(px(2), px(4)))
 
@@ -605,6 +606,13 @@ class SVNExtractorApp:
 
     def browse_target_path(self):
         self._browse_dir(self.var_target_path, "저장 위치 선택")
+
+    def open_history(self):
+        project_path = self.var_project_path.get().strip()
+        if not project_path or not os.path.isdir(project_path):
+            messagebox.showwarning("입력 오류", "프로젝트 경로를 먼저 지정해 주세요.")
+            return
+        HistoryDialog(self, project_path)
 
     def open_folder(self, path):
         subprocess.Popen(['explorer', os.path.normpath(path)])
