@@ -1,13 +1,36 @@
 import json
 import os
-import re
 import sys
 import subprocess
 import shutil
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, font as tkfont
 import threading
 import datetime
+import fnmatch
+import xml.etree.ElementTree as ET
+
+APP_TITLE = "SVN 커밋 파일 자동 추출 프로그램"
+FILTER_HINT = "예) *.java  ·  *.jsp; *.js  ·  loginTotal.jsp  ·  제외는 앞에 ! (!*.css)  ·  비우면 전체"
+MANIFEST_NAME = "_변경목록.txt"
+
+# 이 폴더 아래의 경로가 그대로 WEB-INF/classes 아래 경로가 된다 (앞쪽이 우선)
+SOURCE_ROOTS = ('src/main/java/', 'src/main/resources/', 'src/java/', 'src/resources/', 'src/')
+
+# svn status 상태 중 '커밋되지 않은 로컬 변경 없음'으로 보는 값
+LOCAL_CLEAN_ITEMS = ('normal', 'none', 'unversioned', 'ignored', 'external')
+
+ITEM_LETTER = {'added': 'A', 'modified': 'M', 'replaced': 'R', 'deleted': 'D'}
+
+# 로그 줄에 이 문자열이 있으면 해당 색 태그를 쓴다 (앞쪽이 우선)
+LOG_TAG_RULES = (
+    ('[에러]', 'error'), ('[예외', 'error'), ('[누락]', 'error'),
+    ('[경고]', 'warn'), ('[확인 필요]', 'warn'),
+    ('[클래스 추출', 'extra'), ('[리소스 추출', 'extra'),
+    ('[스킵', 'skip'),
+    ('작업 완료', 'done'),
+)
+
 
 def get_svn_path():
     """PyInstaller 환경에서도 svn.exe 경로를 찾을 수 있도록 처리"""
@@ -27,55 +50,271 @@ def get_config_path():
         base = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, 'svn_extractor_config.json')
 
+def run_svn(svn_exe, args, cwd):
+    """svn 실행 후 (returncode, stdout bytes, stderr str) 반환.
+    stdout은 --xml 출력(항상 UTF-8)을 그대로 넘기고, stderr는 시스템 코드페이지로 디코딩한다.
+    svn은 파이프로 출력할 때 메시지를 시스템 코드페이지(한국어 Windows는 CP949)로 내보낸다."""
+    creationflags = 0
+    if sys.platform == 'win32':
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+    process = subprocess.Popen(
+        [svn_exe] + args,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=creationflags
+    )
+    stdout, stderr = process.communicate()
+    err_encoding = 'mbcs' if sys.platform == 'win32' else 'utf-8'
+    return process.returncode, stdout, stderr.decode(err_encoding, errors='replace')
+
+def parse_revision_input(text):
+    """리비전 입력을 [(시작, 끝), ...] 로 변환 (시작 리비전 포함, 시작 순 정렬). 형식이 틀리면 None.
+    허용 형식: 27376 / 27376:27387 / 27376,27387 / 27376,27380:27385 (섞어 쓰기 가능)"""
+    specs = []
+    for part in text.replace(' ', '').split(','):
+        bounds = part.split(':')
+        if len(bounds) > 2 or not all(b.isascii() and b.isdigit() and int(b) > 0 for b in bounds):
+            return None
+        start, end = int(bounds[0]), int(bounds[-1])
+        specs.append((min(start, end), max(start, end)))
+    return sorted(specs)
+
+def parse_file_filter(text):
+    """필터 입력을 (포함 패턴 목록, 제외 패턴 목록) 으로 변환. 패턴은 소문자, 경로 구분자는 '/'.
+    ';' 또는 ',' 로 구분하고(파일 이름에 공백이 있을 수 있어 공백으로는 나누지 않음), 앞에 '!' 를 붙이면 제외.
+    'java', '.java' 처럼 확장자만 적으면 '*.java', 'pub/web/' 처럼 '/' 로 끝나면 그 폴더 아래 전체."""
+    includes, excludes = [], []
+    for raw in text.replace(',', ';').split(';'):
+        raw = raw.strip()
+        exclude = raw.startswith('!')
+        pattern = raw.lstrip('!').strip().replace('\\', '/').lower()
+        if not pattern:
+            continue
+        if not any(c in pattern for c in '*?[/') and '.' not in pattern.lstrip('.'):
+            pattern = '*.' + pattern.lstrip('.')
+        if pattern.endswith('/'):
+            pattern += '*'
+        (excludes if exclude else includes).append(pattern)
+    return includes, excludes
+
+def matches_pattern(rel_path, pattern):
+    """'/' 가 없는 패턴은 파일 이름에, 있는 패턴은 경로(어느 폴더에서 시작해도 됨)에 맞춰 본다"""
+    path = rel_path.replace('\\', '/').lower()
+    if '/' in pattern:
+        return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(path, '*/' + pattern)
+    return fnmatch.fnmatchcase(path.rsplit('/', 1)[-1], pattern)
+
+def passes_filter(rel_path, file_filter):
+    """포함 패턴이 있으면 그중 하나에 맞아야 하고, 제외 패턴에 하나라도 맞으면 뺀다"""
+    includes, excludes = file_filter
+    if includes and not any(matches_pattern(rel_path, p) for p in includes):
+        return False
+    return not any(matches_pattern(rel_path, p) for p in excludes)
+
+def describe_filter(file_filter):
+    includes, excludes = file_filter
+    parts = []
+    if includes:
+        parts.append("포함 " + ", ".join(includes))
+    if excludes:
+        parts.append("제외 " + ", ".join(excludes))
+    return " / ".join(parts)
+
+def format_spec(spec):
+    start, end = spec
+    return str(start) if start == end else f"{start}:{end}"
+
+def is_test_source(rel_path):
+    """src/test/ 아래 파일 여부 (테스트 소스·리소스는 WEB-INF/classes 배포 대상이 아님)"""
+    return '/src/test/' in '/' + rel_path.replace('\\', '/')
+
+def source_relative_path(rel_path):
+    """프로젝트 기준 상대 경로가 소스 루트 아래면 루트 이후 경로(= WEB-INF/classes 아래 경로, '/' 구분)를,
+    아니면 None 을 반환. src/main/webapp, src/test 처럼 소스 루트가 아닌 src/ 하위는 None."""
+    if is_test_source(rel_path):
+        return None
+    path = '/' + rel_path.replace('\\', '/')
+    for root in SOURCE_ROOTS:
+        idx = path.find('/' + root)
+        if idx < 0:
+            continue
+        rest = path[idx + 1 + len(root):]
+        if root == 'src/' and rest.startswith(('main/', 'test/')):
+            return None
+        return rest or None
+    return None
+
+
+class ExtractResult:
+    """한 번의 추출 작업 결과 집계"""
+    def __init__(self):
+        self.copied = []          # (상태 문자 A/M/R, 상대 경로)
+        self.extra_count = 0      # WEB-INF/classes 쪽으로 추가 복사한 파일 수
+        self.deleted = []         # (상대 경로, 서버 WEB-INF/classes 쪽 대응 경로 또는 None)
+        self.props_only = []      # 속성만 바뀐 파일
+        self.filtered_out = []    # 파일 필터로 제외된 파일
+        self.missing = []         # (파일, 사유)
+        self.local_changed = []   # (상대 경로, svn 상태)
+        self.rev_mismatch = []    # (상대 경로, 설명)
+        self.stale_class = []     # .class 가 .java 보다 오래된 .java 상대 경로
+
+    def check_count(self):
+        return len(self.missing) + len(self.local_changed) + len(self.rev_mismatch) + len(self.stale_class)
+
+
 class SVNExtractorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("SVN 커밋 파일 자동 추출 프로그램")
-        self.root.geometry("700x480")
-        self.root.minsize(600, 450)
+        self.root.title(APP_TITLE)
+
+        # 고해상도 화면에서도 같은 비율로 보이도록 픽셀 값을 DPI 배율로 키운다
+        self.scale = max(1.0, root.winfo_fpixels('1i') / 96.0)
+        self.root.geometry(f"{self.px(760)}x{self.px(720)}")
+        self.root.minsize(self.px(620), self.px(560))
 
         self._cancel_event = threading.Event()
+        self._log_lines = []
+        self._last_log_tag = None
+        self._last_target_path = None
 
+        self.setup_style()
         self.create_widgets()
         self.load_config()
+        self.entry_revision.focus_set()
+
+    def px(self, value):
+        return int(round(value * self.scale))
+
+    def setup_style(self):
+        if sys.platform == 'win32':
+            for name in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont', 'TkCaptionFont'):
+                tkfont.nametofont(name).configure(family='Malgun Gothic', size=10)
+        family = tkfont.nametofont('TkDefaultFont').cget('family')
+        self.font_family = family
+
+        style = ttk.Style(self.root)
+        style.configure('Title.TLabel', font=(family, 14, 'bold'))
+        style.configure('Sub.TLabel', foreground='#6b7280')
+        style.configure('Hint.TLabel', foreground='#6b7280', font=(family, 9))
+        style.configure('FilterOn.TLabel', foreground='#b45309', font=(family, 9, 'bold'))
+        style.configure('Status.TLabel', foreground='#374151')
+        style.configure('Summary.TLabel', font=(family, 10, 'bold'))
+        style.configure('Run.TButton', font=(family, 10, 'bold'), padding=(self.px(20), self.px(5)))
+        style.configure('TLabelframe.Label', font=(family, 10, 'bold'))
 
     def create_widgets(self):
-        main_frame = ttk.Frame(self.root, padding="15")
-        main_frame.pack(fill=tk.BOTH, expand=True)
+        px = self.px
+        main = ttk.Frame(self.root, padding=(px(18), px(14), px(18), px(12)))
+        main.pack(fill=tk.BOTH, expand=True)
+        main.columnconfigure(0, weight=1)
 
-        ttk.Label(main_frame, text="프로젝트 경로 (Working Copy):").grid(row=0, column=0, sticky=tk.W, pady=(0, 5))
+        # 머리글
+        header = ttk.Frame(main)
+        header.grid(row=0, column=0, sticky=tk.EW)
+        ttk.Label(header, text="SVN 커밋 파일 추출", style='Title.TLabel').pack(anchor=tk.W)
+        ttk.Label(header, text="리비전에서 바뀐 파일을 Working Copy에서 찾아 배포용 폴더로 모읍니다.",
+                  style='Sub.TLabel').pack(anchor=tk.W, pady=(px(2), 0))
+
+        # 작업 설정
+        settings = ttk.LabelFrame(main, text=" 작업 설정 ", padding=(px(12), px(8), px(12), px(10)))
+        settings.grid(row=1, column=0, sticky=tk.EW, pady=(px(12), 0))
+        settings.columnconfigure(1, weight=1)
+
         self.var_project_path = tk.StringVar()
-        ttk.Entry(main_frame, textvariable=self.var_project_path).grid(row=1, column=0, sticky=tk.EW, padx=(0, 5))
-        ttk.Button(main_frame, text="찾아보기", command=self.browse_project_path).grid(row=1, column=1)
-
-        ttk.Label(main_frame, text="리비전 번호 (-c) 또는 범위 (예: 100:200):").grid(row=2, column=0, sticky=tk.W, pady=(10, 5))
         self.var_revision = tk.StringVar()
-        entry_revision = ttk.Entry(main_frame, textvariable=self.var_revision)
-        entry_revision.grid(row=3, column=0, sticky=tk.EW, padx=(0, 5))
-        entry_revision.bind('<Return>', lambda e: self.run_extraction_thread())
-
-        ttk.Label(main_frame, text="대상 폴더 경로 (저장 위치):").grid(row=4, column=0, sticky=tk.W, pady=(10, 5))
         self.var_target_path = tk.StringVar()
-        ttk.Entry(main_frame, textvariable=self.var_target_path).grid(row=5, column=0, sticky=tk.EW, padx=(0, 5))
-        ttk.Button(main_frame, text="찾아보기", command=self.browse_target_path).grid(row=5, column=1)
-
-        # 옵션: .class 단일 경로 추출
         self.var_extract_class = tk.BooleanVar(value=True)
-        ttk.Checkbutton(main_frame, text=".java/.xml 리비전 시 실제 WEB-INF/classes 경로 트리에 Class/XML 동시 복사", variable=self.var_extract_class).grid(row=6, column=0, columnspan=2, sticky=tk.W, pady=(10, 0))
+        self.var_filter = tk.StringVar()
 
-        self.btn_run = ttk.Button(main_frame, text="실행", command=self.run_extraction_thread)
-        self.btn_run.grid(row=7, column=0, columnspan=2, pady=(15, 10))
+        ttk.Label(settings, text="프로젝트 경로").grid(row=0, column=0, sticky=tk.W, padx=(0, px(10)), pady=px(4))
+        ttk.Entry(settings, textvariable=self.var_project_path).grid(row=0, column=1, sticky=tk.EW, pady=px(4))
+        ttk.Button(settings, text="찾아보기", command=self.browse_project_path).grid(row=0, column=2, padx=(px(6), 0))
 
-        ttk.Label(main_frame, text="로그 출력:").grid(row=8, column=0, sticky=tk.W)
-        self.text_log = tk.Text(main_frame, height=10, width=65, state=tk.DISABLED, wrap=tk.WORD)
-        self.text_log.grid(row=9, column=0, columnspan=2, sticky=tk.NSEW, pady=(5, 0))
+        ttk.Label(settings, text="리비전").grid(row=1, column=0, sticky=tk.W, padx=(0, px(10)), pady=(px(4), 0))
+        self.entry_revision = ttk.Entry(settings, textvariable=self.var_revision)
+        self.entry_revision.grid(row=1, column=1, sticky=tk.EW, pady=(px(4), 0))
+        self.entry_revision.bind('<Return>', lambda e: self.on_run_key())
+        ttk.Label(settings, text="예) 27376   ·   범위 27376:27387   ·   여러 개 27376,27387",
+                  style='Hint.TLabel').grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=(px(2), px(4)))
 
-        scrollbar = ttk.Scrollbar(main_frame, command=self.text_log.yview)
-        scrollbar.grid(row=9, column=2, sticky=tk.NS, pady=(5, 0))
+        ttk.Label(settings, text="파일 필터").grid(row=3, column=0, sticky=tk.W, padx=(0, px(10)), pady=(px(4), 0))
+        entry_filter = ttk.Entry(settings, textvariable=self.var_filter)
+        entry_filter.grid(row=3, column=1, sticky=tk.EW, pady=(px(4), 0))
+        entry_filter.bind('<Return>', lambda e: self.on_run_key())
+        ttk.Button(settings, text="지우기", command=lambda: self.var_filter.set("")).grid(row=3, column=2, padx=(px(6), 0))
+        self.label_filter_hint = ttk.Label(settings, text=FILTER_HINT, style='Hint.TLabel')
+        self.label_filter_hint.grid(row=4, column=1, columnspan=2, sticky=tk.W, pady=(px(2), px(4)))
+        self.var_filter.trace_add('write', lambda *args: self._update_filter_hint())
+
+        ttk.Label(settings, text="저장 위치").grid(row=5, column=0, sticky=tk.W, padx=(0, px(10)), pady=px(4))
+        ttk.Entry(settings, textvariable=self.var_target_path).grid(row=5, column=1, sticky=tk.EW, pady=px(4))
+        ttk.Button(settings, text="찾아보기", command=self.browse_target_path).grid(row=5, column=2, padx=(px(6), 0))
+
+        ttk.Checkbutton(settings, text="WEB-INF/classes 결과물(.class, XML·properties 등 리소스)도 함께 추출",
+                        variable=self.var_extract_class).grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=(px(8), 0))
+
+        # 실행 / 결과 폴더 / 진행 상태
+        actions = ttk.Frame(main)
+        actions.grid(row=2, column=0, sticky=tk.EW, pady=(px(12), 0))
+        actions.columnconfigure(2, weight=1)
+
+        self.btn_run = ttk.Button(actions, text="실행", style='Run.TButton', command=self.run_extraction_thread)
+        self.btn_run.grid(row=0, column=0)
+        self.btn_open = ttk.Button(actions, text="결과 폴더 열기", command=self.open_last_folder, state=tk.DISABLED)
+        self.btn_open.grid(row=0, column=1, padx=(px(8), 0))
+        self.var_status = tk.StringVar(value="대기 중")
+        ttk.Label(actions, textvariable=self.var_status, style='Status.TLabel', anchor=tk.E).grid(
+            row=0, column=2, sticky=tk.EW, padx=(px(12), 0))
+
+        self.progress = ttk.Progressbar(main, mode='determinate')
+        self.progress.grid(row=3, column=0, sticky=tk.EW, pady=(px(8), 0))
+
+        # 진행 로그
+        log_frame = ttk.LabelFrame(main, text=" 진행 로그 ", padding=px(6))
+        log_frame.grid(row=4, column=0, sticky=tk.NSEW, pady=(px(10), 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+        main.rowconfigure(4, weight=1)
+
+        self.text_log = tk.Text(
+            log_frame, height=12, wrap=tk.WORD, state=tk.DISABLED,
+            font=(self.font_family, 9), relief=tk.FLAT, borderwidth=0,
+            background='#ffffff', foreground='#1f2937', selectbackground='#cfe3ff', selectforeground='#111827',
+            padx=px(8), pady=px(6), spacing1=px(1), spacing3=px(1)
+        )
+        self.text_log.grid(row=0, column=0, sticky=tk.NSEW)
+        scrollbar = ttk.Scrollbar(log_frame, command=self.text_log.yview)
+        scrollbar.grid(row=0, column=1, sticky=tk.NS)
         self.text_log['yscrollcommand'] = scrollbar.set
 
-        main_frame.columnconfigure(0, weight=1)
-        main_frame.rowconfigure(9, weight=1)
+        self.text_log.tag_configure('error', foreground='#c62828')
+        self.text_log.tag_configure('warn', foreground='#b45309')
+        self.text_log.tag_configure('extra', foreground='#1d4ed8')
+        self.text_log.tag_configure('skip', foreground='#6b7280')
+        self.text_log.tag_configure('done', foreground='#15803d', font=(self.font_family, 9, 'bold'))
+        # 읽기 전용 상태에서도 클릭하면 포커스를 받아 Ctrl+C / Ctrl+A 가 동작하도록
+        self.text_log.bind('<1>', lambda e: self.text_log.focus_set(), add='+')
+        self.text_log.bind('<Control-a>', self._select_all_log)
+        self.text_log.bind('<Control-A>', self._select_all_log)
+
+        # 결과 요약
+        self.var_summary = tk.StringVar(value="")
+        self.label_summary = ttk.Label(main, textvariable=self.var_summary, style='Summary.TLabel')
+        self.label_summary.grid(row=5, column=0, sticky=tk.W, pady=(px(8), 0))
+
+    def _update_filter_hint(self):
+        """필터가 걸려 있으면 실제로 해석한 패턴을 눈에 띄게 보여 준다 (설정이 기억되므로 잊지 않도록)"""
+        file_filter = parse_file_filter(self.var_filter.get())
+        if file_filter[0] or file_filter[1]:
+            self.label_filter_hint.config(text="필터 적용 중 — " + describe_filter(file_filter), style='FilterOn.TLabel')
+        else:
+            self.label_filter_hint.config(text=FILTER_HINT, style='Hint.TLabel')
+
+    def _select_all_log(self, event=None):
+        self.text_log.tag_add(tk.SEL, '1.0', tk.END)
+        return 'break'
 
     def load_config(self):
         """저장된 설정을 불러와 UI에 적용"""
@@ -88,6 +327,7 @@ class SVNExtractorApp:
             self.var_project_path.set(config.get('project_path', ''))
             self.var_target_path.set(config.get('target_path', ''))
             self.var_extract_class.set(config.get('extract_class', True))
+            self.var_filter.set(config.get('file_filter', ''))
         except Exception:
             pass  # 설정 로드 실패는 무시하고 기본값 사용
 
@@ -98,43 +338,67 @@ class SVNExtractorApp:
                 'project_path': self.var_project_path.get().strip(),
                 'target_path': self.var_target_path.get().strip(),
                 'extract_class': self.var_extract_class.get(),
+                'file_filter': self.var_filter.get().strip(),
             }
             with open(get_config_path(), 'w', encoding='utf-8') as f:
                 json.dump(config, f, ensure_ascii=False, indent=2)
         except Exception:
             pass  # 설정 저장 실패는 무시
 
-    def browse_project_path(self):
-        path = filedialog.askdirectory(title="프로젝트 경로 (SVN Working Copy) 선택")
+    def _browse_dir(self, var, title):
+        current = var.get().strip()
+        path = filedialog.askdirectory(title=title, initialdir=current if os.path.isdir(current) else None)
         if path:
-            self.var_project_path.set(path)
+            var.set(path)
+
+    def browse_project_path(self):
+        self._browse_dir(self.var_project_path, "프로젝트 경로 (SVN Working Copy) 선택")
 
     def browse_target_path(self):
-        path = filedialog.askdirectory(title="대상 폴더 위치 (저장 위치) 선택")
-        if path:
-            self.var_target_path.set(path)
+        self._browse_dir(self.var_target_path, "저장 위치 선택")
+
+    def open_folder(self, path):
+        subprocess.Popen(['explorer', os.path.normpath(path)])
+
+    def open_last_folder(self):
+        if self._last_target_path and os.path.isdir(self._last_target_path):
+            self.open_folder(self._last_target_path)
+
+    def _ui(self, func):
+        """작업 스레드에서 UI를 바꿀 때는 항상 메인 스레드로 넘긴다"""
+        self.root.after(0, func)
 
     def log(self, message):
-        """스레드 안전하게 로그를 UI 스레드에서 업데이트"""
+        """스레드 안전하게 로그를 UI 스레드에서 업데이트 (변경목록 파일용으로도 모아 둔다)"""
+        self._log_lines.append(message)
+        if message.startswith('   ') and not message.startswith('    '):
+            tag = self._last_log_tag  # 요약 목록의 들여쓴 줄은 바로 위 제목 줄과 같은 색
+        else:
+            tag = next((t for key, t in LOG_TAG_RULES if key in message), None)
+            self._last_log_tag = tag
+
         def _update():
             self.text_log.config(state=tk.NORMAL)
-            self.text_log.insert(tk.END, message + "\n")
+            self.text_log.insert(tk.END, message + "\n", tag)
             self.text_log.see(tk.END)
             self.text_log.config(state=tk.DISABLED)
-        self.root.after(0, _update)
+        self._ui(_update)
 
-    def validate_revision(self, revision):
-        """리비전 형식 검증. 유효하면 (is_range, revision_str) 반환, 무효면 None 반환"""
-        # 범위 형식: 100:200
-        if ':' in revision:
-            parts = revision.split(':')
-            if len(parts) == 2 and all(p.strip().isdigit() and int(p.strip()) > 0 for p in parts):
-                return (True, f"{parts[0].strip()}:{parts[1].strip()}")
-            return None
-        # 단일 리비전: 양의 정수
-        if revision.isdigit() and int(revision) > 0:
-            return (False, revision)
-        return None
+    def set_status(self, text, value=None, maximum=None, busy=None):
+        """상태 문구와 진행 막대 갱신. busy=True 면 진행률을 모르는 단계(막대가 왕복)"""
+        def _update():
+            self.var_status.set(text)
+            if busy is True:
+                self.progress.config(mode='indeterminate')
+                self.progress.start(12)
+            elif busy is False:
+                self.progress.stop()
+                self.progress.config(mode='determinate')
+            if maximum is not None:
+                self.progress.config(maximum=max(1, maximum))
+            if value is not None:
+                self.progress['value'] = value
+        self._ui(_update)
 
     def _request_cancel(self):
         """취소 요청 — 현재 파일 처리 완료 후 루프 중단"""
@@ -144,56 +408,100 @@ class SVNExtractorApp:
 
     def _set_running(self, running: bool):
         """실행 상태에 따라 버튼 텍스트/커맨드 전환"""
+        self._running = running
         if running:
             self.btn_run.config(text="취소", command=self._request_cancel, state=tk.NORMAL)
         else:
             self.btn_run.config(text="실행", command=self.run_extraction_thread, state=tk.NORMAL)
 
-    def show_done_dialog(self, target_path, count):
-        """완료 다이얼로그 — 닫기 / 폴더 열기 버튼 제공"""
+    def on_run_key(self):
+        if not getattr(self, '_running', False):
+            self.run_extraction_thread()
+
+    def show_done_dialog(self, target_path, result):
+        """완료 다이얼로그 — 닫기 / 폴더 열기 버튼 제공. 확인할 항목이 있으면 경고로 표시"""
+        px = self.px
         dlg = tk.Toplevel(self.root)
-        dlg.title("완료")
+        dlg.transient(self.root)
         dlg.resizable(False, False)
-        dlg.grab_set()
 
-        ttk.Label(dlg, text=f"파일 추출이 완료되었습니다.\n(총 {count}개 생성)\n\n추출 폴더:\n{target_path}",
-                  padding="20 15", justify=tk.CENTER).pack()
+        total = len(result.copied) + result.extra_count
+        body = ttk.Frame(dlg, padding=(px(24), px(18), px(24), px(10)))
+        body.pack(fill=tk.BOTH)
 
-        btn_frame = ttk.Frame(dlg, padding="0 0 15 15")
-        btn_frame.pack()
+        if result.check_count():
+            dlg.title("확인 필요")
+            self.root.bell()
+            ttk.Label(body, text="추출은 끝났지만 확인이 필요한 파일이 있습니다.",
+                      font=(self.font_family, 11, 'bold'), foreground='#b45309').pack(anchor=tk.W)
+            lines = [f"총 {total}개 생성"]
+            for label, items in (("가져오지 못한 파일", result.missing),
+                                 ("커밋되지 않은 로컬 변경", result.local_changed),
+                                 ("입력한 리비전과 내용이 다를 수 있는 파일", result.rev_mismatch),
+                                 ("빌드가 안 된 것 같은 .class", result.stale_class)):
+                if items:
+                    lines.append(f"· {label}: {len(items)}개")
+        else:
+            dlg.title("완료")
+            ttk.Label(body, text="파일 추출이 완료되었습니다.",
+                      font=(self.font_family, 11, 'bold'), foreground='#15803d').pack(anchor=tk.W)
+            lines = [f"총 {total}개 생성"]
+        if result.deleted:
+            lines.append(f"· 삭제된 파일 {len(result.deleted)}개 — 서버에서도 지워야 합니다.")
+        if result.filtered_out:
+            lines.append(f"· 파일 필터로 제외: {len(result.filtered_out)}개")
+        if result.check_count() or result.deleted:
+            lines.append(f"\n자세한 내용은 로그 또는 {MANIFEST_NAME} 파일을 확인해 주세요.")
 
-        def open_folder():
-            subprocess.Popen(['explorer', os.path.normpath(target_path)])
+        ttk.Label(body, text="\n".join(lines), justify=tk.LEFT).pack(anchor=tk.W, pady=(px(8), 0))
+        ttk.Label(body, text=f"추출 폴더: {target_path}", style='Hint.TLabel',
+                  wraplength=px(460), justify=tk.LEFT).pack(anchor=tk.W, pady=(px(10), 0))
 
-        ttk.Button(btn_frame, text="폴더 열기", command=open_folder).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="닫기", command=dlg.destroy).pack(side=tk.LEFT, padx=5)
+        btn_frame = ttk.Frame(dlg, padding=(px(24), px(4), px(24), px(16)))
+        btn_frame.pack(fill=tk.X)
+        ttk.Button(btn_frame, text="닫기", command=dlg.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btn_frame, text="폴더 열기",
+                   command=lambda: (self.open_folder(target_path), dlg.destroy())).pack(side=tk.RIGHT, padx=(0, px(6)))
 
+        dlg.bind('<Escape>', lambda e: dlg.destroy())
         dlg.update_idletasks()
         x = self.root.winfo_x() + (self.root.winfo_width() - dlg.winfo_width()) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - dlg.winfo_height()) // 3
         dlg.geometry(f"+{x}+{y}")
+        dlg.grab_set()
+        dlg.focus_set()
 
     def run_extraction_thread(self):
         project_path = self.var_project_path.get().strip()
-        revision = self.var_revision.get().strip()
+        revision_text = self.var_revision.get().strip()
         base_target_path = self.var_target_path.get().strip()
 
-        if not project_path or not revision or not base_target_path:
-            messagebox.showwarning("입력 오류", "프로젝트 경로, 리비전 번호, 대상 폴더 경로를 모두 입력해 주세요.")
+        if not project_path or not revision_text or not base_target_path:
+            messagebox.showwarning("입력 오류", "프로젝트 경로, 리비전, 저장 위치를 모두 입력해 주세요.")
             return
 
-        revision_info = self.validate_revision(revision)
-        if revision_info is None:
+        specs = parse_revision_input(revision_text)
+        if specs is None:
             messagebox.showwarning(
                 "입력 오류",
-                "리비전 번호는 양의 정수(예: 123) 또는 범위(예: 100:200) 형식이어야 합니다."
+                "리비전 형식이 올바르지 않습니다.\n\n"
+                "· 하나: 27376\n· 범위: 27376:27387\n· 여러 개: 27376,27387 (범위와 섞어 쓰기 가능)"
             )
+            self.entry_revision.focus_set()
             return
 
         self.save_config()
+        # tkinter 변수는 메인 스레드에서 읽어 작업 스레드에 값으로 넘긴다
+        extract_class = self.var_extract_class.get()
+        filter_text = self.var_filter.get().strip()
 
         self._cancel_event.clear()
         self._set_running(True)
+        self._log_lines = []
+        self.var_summary.set("")
+        self.label_summary.config(foreground='')
+        self.btn_open.config(state=tk.DISABLED)
+        self.progress['value'] = 0
 
         self.text_log.config(state=tk.NORMAL)
         self.text_log.delete(1.0, tk.END)
@@ -201,7 +509,7 @@ class SVNExtractorApp:
 
         thread = threading.Thread(
             target=self.extract_files,
-            args=(project_path, revision_info, base_target_path)
+            args=(project_path, specs, base_target_path, extract_class, filter_text)
         )
         thread.daemon = True
         thread.start()
@@ -233,10 +541,12 @@ class SVNExtractorApp:
         return best
 
     def extract_class_files(self, java_file_path, project_path, target_path, web_inf_classes):
-        """Java 파일에서 패키지명을 찾아 실제 WEB-INF/classes 경로와 동일한 트리에 class 파일 복사"""
+        """Java 파일에서 패키지명을 찾아 실제 WEB-INF/classes 경로와 동일한 트리에 class 파일 복사.
+        (복사한 개수, .class 가 .java 보다 오래됐는지) 반환"""
         package_path = ""
         try:
-            with open(java_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            # utf-8-sig: 파일 맨 앞 BOM 이 있어도 package 줄을 읽을 수 있게
+            with open(java_file_path, 'r', encoding='utf-8-sig', errors='ignore') as f:
                 for line in f:
                     line = line.strip()
                     if line.startswith('package '):
@@ -248,18 +558,17 @@ class SVNExtractorApp:
 
         if not package_path:
             self.log(f"[경고] package 선언을 찾을 수 없어 클래스 추출을 건너뜁니다: {os.path.basename(java_file_path)}")
-            return 0
+            return 0, False
 
         class_name = os.path.splitext(os.path.basename(java_file_path))[0]
         expected_class_dir = os.path.join(web_inf_classes, package_path)
 
         if not os.path.exists(expected_class_dir):
             self.log(f"[경고] 컴파일된 경로가 존재하지 않습니다: {expected_class_dir}")
-            return 0
+            return 0, False
 
         rel_web_inf_classes = os.path.relpath(web_inf_classes, project_path)
         dest_class_dir = os.path.join(target_path, rel_web_inf_classes, package_path)
-        os.makedirs(dest_class_dir, exist_ok=True)
 
         copied_count = 0
         for file_in_dir in os.listdir(expected_class_dir):
@@ -267,6 +576,7 @@ class SVNExtractorApp:
                 src_class = os.path.join(expected_class_dir, file_in_dir)
                 dest_class = os.path.join(dest_class_dir, file_in_dir)
                 try:
+                    os.makedirs(dest_class_dir, exist_ok=True)
                     shutil.copy2(src_class, dest_class)
                     rel_dest = os.path.relpath(dest_class, target_path)
                     self.log(f"[클래스 추출(WEB-INF)] {rel_dest}")
@@ -274,123 +584,215 @@ class SVNExtractorApp:
                 except OSError as e:
                     self.log(f"[경고] 클래스 파일 복사 실패: {file_in_dir} -> {e}")
 
-        return copied_count
+        # .java 를 고친 뒤 다시 빌드하지 않았으면 .class 가 .java 보다 오래돼 있다
+        stale = False
+        main_class = os.path.join(expected_class_dir, f"{class_name}.class")
+        if os.path.exists(main_class) and os.path.getmtime(main_class) < os.path.getmtime(java_file_path):
+            stale = True
+            self.log(f"[경고] {class_name}.class 가 .java 보다 오래되었습니다. 빌드 후 다시 실행하세요.")
 
-    def extract_xml_to_classes(self, xml_file_path, project_path, target_path, web_inf_classes):
-        """XML 파일의 원본 경로에서 소스 루트 영역을 분리하여 WEB-INF/classes 트리에 패키지 구조로 복사"""
-        rel_xml_path = os.path.relpath(xml_file_path, project_path).replace('\\', '/')
+        return copied_count, stale
 
-        source_roots = [
-            'src/main/java/',
-            'src/main/resources/',
-            'src/java/',
-            'src/resources/',
-            'src/'
-        ]
-
-        package_like_path = None
-        for root in source_roots:
-            if rel_xml_path.startswith(root):
-                package_like_path = rel_xml_path[len(root):]
-                break
-            elif f"/{root}" in rel_xml_path:
-                idx = rel_xml_path.find(f"/{root}")
-                package_like_path = rel_xml_path[idx + len(f"/{root}"):]
-                break
-
-        if not package_like_path:
-            return 0
-
+    def extract_resource_to_classes(self, src_file_path, sub_path, project_path, target_path, web_inf_classes):
+        """소스 루트 아래 리소스(XML, properties 등)를 WEB-INF/classes 트리의 같은 위치로 복사"""
         rel_web_inf_classes = os.path.relpath(web_inf_classes, project_path)
-        dest_xml_path = os.path.join(target_path, rel_web_inf_classes, package_like_path)
+        dest_path = os.path.join(target_path, rel_web_inf_classes, sub_path.replace('/', os.sep))
 
-        os.makedirs(os.path.dirname(dest_xml_path), exist_ok=True)
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
         try:
-            shutil.copy2(xml_file_path, dest_xml_path)
-            rel_dest = os.path.relpath(dest_xml_path, target_path)
-            self.log(f"[XML 추출(WEB-INF)] {rel_dest}")
+            shutil.copy2(src_file_path, dest_path)
+            rel_dest = os.path.relpath(dest_path, target_path)
+            self.log(f"[리소스 추출(WEB-INF)] {rel_dest}")
             return 1
         except OSError as e:
-            self.log(f"[경고] XML 파일 복사 실패: {os.path.basename(xml_file_path)} -> {e}")
+            self.log(f"[경고] 리소스 파일 복사 실패: {os.path.basename(src_file_path)} -> {e}")
             return 0
 
-    def extract_files(self, project_path, revision_info, base_target_path):
-        is_range, revision_str = revision_info
+    def get_wc_status(self, svn_exe, project_path):
+        """Working Copy 전체 상태를 {정규화된 절대경로: (svn 상태, 작업 리비전, 마지막 커밋 리비전)} 로 반환.
+        서버에 묻지 않고 로컬 정보만 읽는다. 실패하면 None."""
+        rc, stdout, stderr = run_svn(svn_exe, ['status', '-v', '--xml'], project_path)
+        if rc != 0:
+            self.log(f"[경고] Working Copy 상태 확인(svn status) 실패. 로컬 변경·리비전 확인 없이 진행합니다:\n{stderr}")
+            return None
+
+        def to_int(value):
+            return int(value) if value and value.isdigit() else None
+
+        status = {}
+        for entry in ET.fromstring(stdout).iter('entry'):
+            wc_status = entry.find('wc-status')
+            if wc_status is None:
+                continue
+            commit = wc_status.find('commit')
+            abs_path = os.path.normpath(os.path.join(project_path, entry.get('path')))
+            status[os.path.normcase(abs_path)] = (
+                wc_status.get('item'),
+                to_int(wc_status.get('revision')),
+                to_int(commit.get('revision')) if commit is not None else None,
+            )
+        return status
+
+    def get_changed_paths(self, svn_exe, project_path, specs):
+        """리비전 목록의 변경 파일을 합쳐 [(상대 경로, item, kind, (시작, 끝))] 로 반환. svn 실패 시 None.
+        같은 파일이 여러 리비전에 있으면 뒤 리비전 상태가 이긴다(속성만 바뀐 'none'은 앞 상태를 덮지 않음)."""
+        merged = {}
+        for spec in specs:
+            start, end = spec
+            if start == end:
+                args = ['diff', '--summarize', '--xml', '-c', str(start)]
+            else:
+                # 시작 리비전도 포함되도록 start-1:end 로 변환
+                args = ['diff', '--summarize', '--xml', '-r', f"{start - 1}:{end}"]
+
+            returncode, stdout, stderr = run_svn(svn_exe, args, project_path)
+            if returncode != 0:
+                self.log(f"[에러] SVN 명령 실행 실패 (리비전 {format_spec(spec)}):\n{stderr}")
+                return None
+
+            # --xml 출력은 OS 언어 설정과 무관하게 UTF-8이라 한글 경로가 깨지지 않는다.
+            # <path item="added|modified|deleted|replaced|none" props="..." kind="file|dir">경로</path>
+            for elem in ET.fromstring(stdout).iter('path'):
+                rel_path = (elem.text or '').strip()
+                item = elem.get('item')
+                key = os.path.normcase(os.path.normpath(rel_path))
+                if item == 'none' and key in merged:
+                    continue
+                merged.pop(key, None)  # 뒤 리비전 순서로 다시 넣는다
+                merged[key] = (rel_path, item, elem.get('kind'), spec)
+        return list(merged.values())
+
+    def deleted_counterpart(self, rel_path, project_path, all_web_inf_classes):
+        """삭제된 소스 파일에 대응하는 서버 WEB-INF/classes 쪽 경로 (없으면 None)"""
+        sub_path = source_relative_path(rel_path)
+        if not sub_path or not all_web_inf_classes:
+            return None
+        abs_path = os.path.normpath(os.path.join(project_path, rel_path))
+        web_inf_classes = self.select_best_web_inf_classes(abs_path, all_web_inf_classes)
+        if not web_inf_classes:
+            return None
+        base = os.path.join(os.path.relpath(web_inf_classes, project_path), sub_path.replace('/', os.sep))
+        if base.endswith('.java'):
+            return base[:-5] + ".class (내부 클래스 $*.class 포함)"
+        return base
+
+    def missing_reason(self, abs_file_path, project_path, wc_status, max_rev):
+        """Working Copy 에 파일이 없을 때 그럴 만한 이유"""
+        if wc_status:
+            folder = os.path.dirname(abs_file_path)
+            entry = wc_status.get(os.path.normcase(folder)) or wc_status.get(os.path.normcase(os.path.normpath(project_path)))
+            if entry and entry[1] is not None and entry[1] < max_rev:
+                return f"Working Copy(r{entry[1]})가 입력한 리비전보다 오래되었습니다. Update 후 다시 실행하세요."
+        return "이후 리비전에서 삭제되었거나 이름이 바뀌었을 수 있습니다."
+
+    def write_manifest(self, target_path, project_path, specs, result, cancelled, file_filter):
+        """추출 폴더에 변경목록 파일(추출·삭제·확인 필요 목록과 전체 로그)을 저장"""
+        lines = [
+            "SVN 커밋 파일 추출 결과",
+            "=" * 60,
+            f"생성 시각 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"프로젝트  : {project_path}",
+            f"리비전    : {','.join(format_spec(s) for s in specs)}",
+            f"파일 필터 : {describe_filter(file_filter) or '없음 (전체)'}",
+            f"상태      : {'취소됨 (일부만 처리)' if cancelled else '완료'}",
+            "",
+            f"[추가·수정 — 추출됨] {len(result.copied)}개 (+ WEB-INF/classes 쪽 {result.extra_count}개)",
+        ]
+        lines += [f"  {letter}  {path}" for letter, path in result.copied]
+        lines += ["", f"[삭제됨 — 서버에서도 지워야 할 파일] {len(result.deleted)}개"]
+        for path, counterpart in result.deleted:
+            lines.append(f"  D  {path}")
+            if counterpart:
+                lines.append(f"       └ 서버 쪽: {counterpart}")
+        if result.filtered_out:
+            lines += ["", f"[파일 필터로 제외] {len(result.filtered_out)}개"]
+            lines += [f"     {path}" for path in result.filtered_out]
+        if result.props_only:
+            lines += ["", f"[속성만 변경 — 건너뜀] {len(result.props_only)}개"]
+            lines += [f"     {path}" for path in result.props_only]
+        lines += ["", f"[확인 필요] {result.check_count()}개"]
+        lines += [f"  누락      {path} — {reason}" for path, reason in result.missing]
+        lines += [f"  로컬 변경 {path} ({state})" for path, state in result.local_changed]
+        lines += [f"  리비전    {path} — {desc}" for path, desc in result.rev_mismatch]
+        lines += [f"  빌드 확인 {path} — .class 가 .java 보다 오래됨" for path in result.stale_class]
+        lines += ["", "=" * 60, "[전체 로그]"] + list(self._log_lines)
+
+        try:
+            # BOM 을 붙여 메모장 등에서도 한글이 깨지지 않게
+            with open(os.path.join(target_path, MANIFEST_NAME), 'w', encoding='utf-8-sig') as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            self.log(f"[경고] 변경목록 파일 저장 실패: {e}")
+
+    def finish(self, target_path, result, cancelled):
+        """작업 종료 후 요약 줄·버튼·완료 창 처리 (메인 스레드)"""
+        self._last_target_path = target_path
+        self.btn_open.config(state=tk.NORMAL)
+        total = len(result.copied) + result.extra_count
+        parts = [f"원본 {len(result.copied)}", f"WEB-INF {result.extra_count}", f"삭제 {len(result.deleted)}"]
+        if result.filtered_out:
+            parts.append(f"필터 제외 {len(result.filtered_out)}")
+        checks = result.check_count()
+        parts.append(f"확인 필요 {checks}")
+        prefix = "취소됨 — " if cancelled else f"총 {total}개 추출 — "
+        self.var_summary.set(prefix + "  ·  ".join(parts))
+        self.label_summary.config(foreground='#b45309' if checks or cancelled else '#15803d')
+        if not cancelled:
+            self.show_done_dialog(target_path, result)
+
+    def extract_files(self, project_path, specs, base_target_path, extract_class, filter_text=''):
+        result = ExtractResult()
         target_path = None
-        extracted_count = 0
         cancelled = False
+        finished = False
+        max_rev = max(end for _, end in specs)
+        revision_label = ','.join(format_spec(s) for s in specs)
+        file_filter = parse_file_filter(filter_text)
         try:
             # 경로 사전 검증
             if not os.path.isdir(project_path):
                 self.log(f"[에러] 프로젝트 경로가 존재하지 않습니다: {project_path}")
                 return
             if not os.path.isdir(base_target_path):
-                self.log(f"[에러] 대상 폴더가 존재하지 않습니다: {base_target_path}")
+                self.log(f"[에러] 저장 위치 폴더가 존재하지 않습니다: {base_target_path}")
                 return
 
-            self.log(f"작업을 시작합니다... (리비전: {revision_str})")
+            self.log(f"작업을 시작합니다... (리비전: {revision_label})")
+
+            svn_exe = get_svn_path()
+            if not os.path.exists(svn_exe):
+                self.log(f"[알림] 번들된 svn.exe 가 없어 시스템 svn 을 사용합니다.")
+                svn_exe = 'svn'
+
+            self.set_status("SVN에서 변경 목록을 가져오는 중...", busy=True)
+            changed = self.get_changed_paths(svn_exe, project_path, specs)
+            if changed is None:
+                return
+            if not changed:
+                self.log("[알림] 해당 리비전에 변경된 파일이 존재하지 않습니다.")
+                return
+
+            if file_filter[0] or file_filter[1]:
+                files = [c for c in changed if c[2] != 'dir']
+                changed = [c for c in files if passes_filter(c[0], file_filter)]
+                result.filtered_out = [c[0] for c in files if not passes_filter(c[0], file_filter)]
+                self.log(f"[알림] 파일 필터 적용: {describe_filter(file_filter)}")
+                self.log(f"[알림] 변경 파일 {len(files)}개 중 {len(changed)}개가 필터에 맞고, {len(result.filtered_out)}개는 제외합니다.")
+                if not changed:
+                    self.log("[경고] 필터에 맞는 변경 파일이 없습니다. 필터를 확인하세요.")
+                    return
 
             timestamp_foldername = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
             target_path = os.path.join(base_target_path, timestamp_foldername)
             os.makedirs(target_path, exist_ok=True)
             self.log(f"[알림] 최종 추출 폴더 생성됨:\n -> {target_path}")
 
-            svn_exe = get_svn_path()
-            if not os.path.exists(svn_exe):
-                self.log(f"[경고] 번들된 svn.exe 존재하지 않음. 시스템 svn을 시도합니다.")
-                svn_exe = 'svn'
+            self.set_status("Working Copy 상태 확인 중...")
+            wc_status = self.get_wc_status(svn_exe, project_path)
 
-            # 범위 리비전(100:200)은 -r 옵션, 단일 리비전은 -c 옵션 사용
-            # 범위 입력 시 시작 리비전도 포함되도록 start-1:end 로 변환
-            if is_range:
-                start, end = revision_str.split(':')
-                adjusted_range = f"{int(start) - 1}:{end}"
-                cmd = [svn_exe, 'diff', '--summarize', '-r', adjusted_range]
-            else:
-                cmd = [svn_exe, 'diff', '--summarize', '-c', revision_str]
-
-            creationflags = 0
-            if sys.platform == 'win32':
-                creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
-
-            process = subprocess.Popen(
-                cmd,
-                cwd=project_path,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=creationflags,
-                encoding='utf-8',
-                errors='replace'
-            )
-
-            stdout, stderr = process.communicate()
-
-            if process.returncode != 0:
-                self.log(f"[에러] SVN 명령 실행 실패:\n{stderr}")
-                return
-
-            if not stdout.strip():
-                self.log("[알림] 해당 리비전에 변경된 파일이 존재하지 않습니다.")
-                return
-
-            # SVN diff --summarize 출력 형식: "M       path/to/file"
-            raw_lines = stdout.strip().split('\n')
-            parsed_files = []
-            for line in raw_lines:
-                if not line.strip():
-                    continue
-                match = re.match(r'^([A-Z?!~C])\s{6}(.+)$', line)
-                if not match:
-                    self.log(f"[경고] 파싱 실패한 줄 (건너뜀): {line}")
-                    continue
-                parsed_files.append((match.group(1), match.group(2).strip()))
-
-            total = len(parsed_files)
-
-            extract_class = self.var_extract_class.get()
             all_web_inf_classes = []
             if extract_class:
+                self.set_status("WEB-INF/classes 폴더 찾는 중...")
                 self.log("\n프로젝트 내 'WEB-INF/classes' 폴더 탐색 진행중...")
                 all_web_inf_classes = self.find_web_inf_classes_all(project_path)
                 if all_web_inf_classes:
@@ -398,20 +800,36 @@ class SVNExtractorApp:
                         rel_wic = os.path.relpath(wic, project_path)
                         self.log(f"[탐색 완료] 발견된 경로: {rel_wic}")
                     if len(all_web_inf_classes) > 1:
-                        self.log(f"[알림] WEB-INF/classes가 {len(all_web_inf_classes)}개 발견됨. Java 파일별로 가장 가까운 경로를 자동 선택합니다.")
+                        self.log(f"[알림] WEB-INF/classes가 {len(all_web_inf_classes)}개 발견됨. 파일별로 가장 가까운 경로를 자동 선택합니다.")
                 else:
                     self.log("[경고] WEB-INF/classes 폴더를 찾지 못하여 추가 패키징이 스킵됩니다.")
                 self.log("-" * 40)
 
-            for idx, (status, file_path) in enumerate(parsed_files, start=1):
+            total = len(changed)
+            self.set_status(f"0/{total} 처리 중", value=0, maximum=total, busy=False)
+
+            for idx, (file_path, item, kind, spec) in enumerate(changed, start=1):
                 # 취소 요청 확인
                 if self._cancel_event.is_set():
                     self.log("[알림] 사용자 요청으로 작업이 중단되었습니다.")
                     cancelled = True
                     break
 
-                if status == 'D':
+                self.set_status(f"{idx}/{total} 처리 중 — {os.path.basename(file_path)}", value=idx)
+
+                if item == 'deleted':
                     self.log(f"[{idx}/{total}] [스킵(삭제됨)] {file_path}")
+                    counterpart = self.deleted_counterpart(file_path, project_path, all_web_inf_classes) if extract_class else None
+                    result.deleted.append((file_path, counterpart))
+                    continue
+
+                if kind == 'dir':
+                    continue
+
+                if item == 'none':
+                    # 내용은 그대로이고 svn 속성만 바뀐 파일
+                    self.log(f"[{idx}/{total}] [스킵(속성만 변경)] {file_path}")
+                    result.props_only.append(file_path)
                     continue
 
                 abs_file_path = os.path.normpath(os.path.join(project_path, file_path))
@@ -420,47 +838,134 @@ class SVNExtractorApp:
                     continue
 
                 if not os.path.exists(abs_file_path):
-                    self.log(f"[{idx}/{total}] [경고] 워킹 디렉터리 내 파일 없음: {abs_file_path}")
+                    reason = self.missing_reason(abs_file_path, project_path, wc_status, max_rev)
+                    self.log(f"[{idx}/{total}] [경고] 워킹 디렉터리 내 파일 없음: {file_path}\n      → {reason}")
+                    result.missing.append((file_path, reason))
                     continue
 
                 rel_path = os.path.relpath(abs_file_path, project_path)
                 dest_path = os.path.join(target_path, rel_path)
 
+                # Working Copy 파일을 복사하므로, 커밋된 리비전 내용과 다를 수 있는 경우를 알린다
+                entry = wc_status.get(os.path.normcase(abs_file_path)) if wc_status else None
+                if entry:
+                    wc_item, _, commit_rev = entry
+                    if wc_item not in LOCAL_CLEAN_ITEMS:
+                        self.log(f"[{idx}/{total}] [경고] 커밋되지 않은 로컬 변경({wc_item})이 있어 리비전 내용과 다를 수 있습니다: {rel_path}")
+                        result.local_changed.append((rel_path, wc_item))
+                    elif commit_rev is not None and commit_rev > max_rev:
+                        desc = f"이후 리비전 r{commit_rev}에서 다시 수정됨"
+                        self.log(f"[{idx}/{total}] [경고] {desc} (입력한 리비전 내용과 다를 수 있음): {rel_path}")
+                        result.rev_mismatch.append((rel_path, desc))
+                    elif commit_rev is not None and commit_rev < spec[0]:
+                        desc = f"Working Copy에 이 변경이 아직 없음 (마지막 커밋 r{commit_rev}, Update 필요)"
+                        self.log(f"[{idx}/{total}] [경고] {desc}: {rel_path}")
+                        result.rev_mismatch.append((rel_path, desc))
+
                 os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                 try:
                     shutil.copy2(abs_file_path, dest_path)
                     self.log(f"[{idx}/{total}] [원본 복사] {rel_path}")
-                    extracted_count += 1
+                    result.copied.append((ITEM_LETTER.get(item, '?'), rel_path))
                 except OSError as e:
                     self.log(f"[{idx}/{total}] [경고] 파일 복사 실패: {rel_path} -> {e}")
+                    result.missing.append((rel_path, f"복사 실패: {e}"))
                     continue
 
-                if extract_class and all_web_inf_classes:
-                    if abs_file_path.endswith('.java'):
-                        web_inf_classes = self.select_best_web_inf_classes(abs_file_path, all_web_inf_classes)
-                        if web_inf_classes:
-                            cls_count = self.extract_class_files(abs_file_path, project_path, target_path, web_inf_classes)
-                            extracted_count += cls_count
+                if not (extract_class and all_web_inf_classes):
+                    continue
 
-                    elif abs_file_path.endswith('.xml'):
-                        web_inf_classes = self.select_best_web_inf_classes(abs_file_path, all_web_inf_classes)
-                        if web_inf_classes:
-                            xml_count = self.extract_xml_to_classes(abs_file_path, project_path, target_path, web_inf_classes)
-                            extracted_count += xml_count
+                if is_test_source(rel_path):
+                    self.log(f"[{idx}/{total}] [스킵(테스트 소스)] {rel_path} — WEB-INF/classes 배포 대상이 아닙니다.")
+                    continue
 
-            if not cancelled:
-                self.log(f"\n작업 완료! 대상 폴더에 총 {extracted_count}개의 파일이 추출되었습니다.")
-                tp = target_path
-                cnt = extracted_count
-                self.root.after(0, lambda: self.show_done_dialog(tp, cnt))
+                web_inf_classes = self.select_best_web_inf_classes(abs_file_path, all_web_inf_classes)
+                if not web_inf_classes:
+                    continue
+
+                if abs_file_path.endswith('.java'):
+                    cls_count, stale = self.extract_class_files(abs_file_path, project_path, target_path, web_inf_classes)
+                    result.extra_count += cls_count
+                    if cls_count == 0:
+                        result.missing.append((f"{rel_path} (.class)", "빌드 결과물에서 .class 를 찾지 못했습니다."))
+                    if stale:
+                        result.stale_class.append(rel_path)
+                else:
+                    sub_path = source_relative_path(rel_path)
+                    if sub_path:
+                        result.extra_count += self.extract_resource_to_classes(
+                            abs_file_path, sub_path, project_path, target_path, web_inf_classes)
+
+            total_count = len(result.copied) + result.extra_count
+            if cancelled:
+                self.log(f"\n작업이 취소되었습니다. 그때까지 {total_count}개의 파일이 추출되었습니다.")
+            else:
+                self.log(f"\n작업 완료! 대상 폴더에 총 {total_count}개의 파일이 추출되었습니다.")
+            self.log(f" - 원본 {len(result.copied)}개, WEB-INF 클래스/리소스 {result.extra_count}개")
+            if result.filtered_out:
+                self.log(f" - 파일 필터로 제외 {len(result.filtered_out)}개 ({describe_filter(file_filter)})")
+            if result.deleted or result.props_only:
+                self.log(f" - 스킵: 삭제됨 {len(result.deleted)}개, 속성만 변경 {len(result.props_only)}개")
+            if result.missing:
+                self.log(f"[누락] 가져오지 못한 파일 {len(result.missing)}개:")
+                for path, reason in result.missing:
+                    self.log(f"   {path} — {reason}")
+            if result.local_changed:
+                self.log(f"[확인 필요] 커밋되지 않은 로컬 변경이 있는 파일 {len(result.local_changed)}개:")
+                for path, state in result.local_changed:
+                    self.log(f"   {path} ({state})")
+            if result.rev_mismatch:
+                self.log(f"[확인 필요] 입력한 리비전과 내용이 다를 수 있는 파일 {len(result.rev_mismatch)}개:")
+                for path, desc in result.rev_mismatch:
+                    self.log(f"   {path} — {desc}")
+            if result.stale_class:
+                self.log(f"[확인 필요] .class 가 .java 보다 오래된 파일 {len(result.stale_class)}개 (빌드 필요):")
+                for path in result.stale_class:
+                    self.log(f"   {path}")
+            self.write_manifest(target_path, project_path, specs, result, cancelled, file_filter)
+            self.log(f"[알림] 변경목록 저장: {os.path.join(target_path, MANIFEST_NAME)}")
+            finished = True
+            tp = target_path
+            self._ui(lambda: self.finish(tp, result, cancelled))
 
         except Exception as e:
             self.log(f"[예외 발생] {str(e)}")
-            self.root.after(0, lambda: messagebox.showerror("오류", f"프로그램 실행 중 치명적 오류:\n{str(e)}"))
+            self._ui(lambda: messagebox.showerror("오류", f"프로그램 실행 중 치명적 오류:\n{str(e)}"))
         finally:
-            self.root.after(0, lambda: self._set_running(False))
+            if cancelled:
+                status_text = "취소됨"
+            elif finished:
+                status_text = "완료"
+            else:
+                status_text = "중단됨 — 로그를 확인하세요"
+
+            def _reset():
+                self._set_running(False)
+                self.progress.stop()  # stop() 은 값도 0으로 되돌리므로 완료 시 다시 채운다
+                self.progress.config(mode='determinate')
+                if finished and not cancelled:
+                    self.progress['value'] = self.progress['maximum']
+                self.var_status.set(status_text)
+            self._ui(_reset)
+
+
+def enable_dpi_awareness():
+    """Windows 화면 배율(125%, 150% 등)에서 글자가 흐려지지 않도록 DPI 인식 켜기"""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 
 if __name__ == "__main__":
+    enable_dpi_awareness()
     root = tk.Tk()
     app = SVNExtractorApp(root)
     root.mainloop()
