@@ -196,6 +196,223 @@ class ExtractResult:
         return len(self.missing) + len(self.local_changed) + len(self.rev_mismatch) + len(self.stale_class)
 
 
+class HistoryDialog:
+    """기간을 지정해 커밋 목록을 보고, 체크한 리비전을 메인 창의 기존 추출 흐름으로 넘기는 창"""
+    CHECKED, UNCHECKED = '☑', '☐'
+
+    def __init__(self, app, project_path):
+        self.app = app
+        self.project_path = project_path
+        self.commits = []
+        self.checked = set()
+        self._query_seq = 0
+
+        px = app.px
+        self.win = tk.Toplevel(app.root)
+        self.win.title("SVN 커밋 히스토리")
+        self.win.transient(app.root)
+        self.win.geometry(f"{px(820)}x{px(600)}")
+        self.win.minsize(px(600), px(420))
+
+        body = ttk.Frame(self.win, padding=(px(14), px(12), px(14), px(12)))
+        body.pack(fill=tk.BOTH, expand=True)
+        body.columnconfigure(0, weight=1)
+
+        # 기간
+        top = ttk.Frame(body)
+        top.grid(row=0, column=0, sticky=tk.EW)
+        today = datetime.date.today().isoformat()
+        self.var_start = tk.StringVar(value=today)
+        self.var_end = tk.StringVar(value=today)
+        ttk.Label(top, text="기간").pack(side=tk.LEFT, padx=(0, px(8)))
+        for var in (self.var_start, self.var_end):
+            entry = ttk.Entry(top, textvariable=var, width=12)
+            entry.pack(side=tk.LEFT)
+            entry.bind('<Return>', lambda e: self.query())
+            if var is self.var_start:
+                ttk.Label(top, text="~").pack(side=tk.LEFT, padx=px(6))
+        for label, back in (("오늘", 0), ("어제", 1), ("최근 7일", 6)):
+            ttk.Button(top, text=label, command=lambda b=back: self._quick_range(b)).pack(side=tk.LEFT, padx=(px(6), 0))
+        ttk.Button(top, text="조회", command=self.query).pack(side=tk.LEFT, padx=(px(12), 0))
+
+        # 커밋 목록
+        list_frame = ttk.Frame(body)
+        list_frame.grid(row=1, column=0, sticky=tk.NSEW, pady=(px(10), 0))
+        list_frame.columnconfigure(0, weight=1)
+        list_frame.rowconfigure(0, weight=1)
+        body.rowconfigure(1, weight=3)
+        columns = (('check', '', 36, tk.CENTER), ('rev', '리비전', 70, tk.E), ('time', '시각', 100, tk.CENTER),
+                   ('author', '작성자', 90, tk.W), ('msg', '메시지', 380, tk.W), ('files', '파일', 50, tk.E))
+        self.tree = ttk.Treeview(list_frame, columns=[c[0] for c in columns], show='headings', selectmode='browse')
+        for key, title, width, anchor in columns:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=px(width), anchor=anchor, stretch=(key == 'msg'))
+        self.tree.grid(row=0, column=0, sticky=tk.NSEW)
+        scroll = ttk.Scrollbar(list_frame, command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky=tk.NS)
+        self.tree['yscrollcommand'] = scroll.set
+        self.tree.bind('<Button-1>', self._on_click)
+        self.tree.bind('<Double-1>', self._on_double_click)
+        self.tree.bind('<space>', lambda e: self._toggle(self.tree.focus()))
+        self.tree.bind('<<TreeviewSelect>>', lambda e: self._show_detail())
+
+        # 선택 버튼 / 상태 줄
+        mid = ttk.Frame(body)
+        mid.grid(row=2, column=0, sticky=tk.EW, pady=(px(6), 0))
+        ttk.Button(mid, text="전체 선택", command=lambda: self._set_all(True)).pack(side=tk.LEFT)
+        ttk.Button(mid, text="전체 해제", command=lambda: self._set_all(False)).pack(side=tk.LEFT, padx=(px(6), 0))
+        self.label_status = ttk.Label(mid, text="", style='Status.TLabel')
+        self.label_status.pack(side=tk.RIGHT)
+
+        # 선택한 커밋 상세
+        detail_frame = ttk.LabelFrame(body, text=" 선택한 커밋 ", padding=px(6))
+        detail_frame.grid(row=3, column=0, sticky=tk.NSEW, pady=(px(8), 0))
+        detail_frame.columnconfigure(0, weight=1)
+        detail_frame.rowconfigure(0, weight=1)
+        body.rowconfigure(3, weight=2)
+        self.text_detail = tk.Text(detail_frame, height=7, wrap=tk.NONE, state=tk.DISABLED,
+                                   font=(app.font_family, 9), relief=tk.FLAT, borderwidth=0,
+                                   background='#ffffff', padx=px(6), pady=px(4))
+        self.text_detail.grid(row=0, column=0, sticky=tk.NSEW)
+        detail_scroll = ttk.Scrollbar(detail_frame, command=self.text_detail.yview)
+        detail_scroll.grid(row=0, column=1, sticky=tk.NS)
+        self.text_detail['yscrollcommand'] = detail_scroll.set
+
+        # 추출 / 닫기
+        bottom = ttk.Frame(body)
+        bottom.grid(row=4, column=0, sticky=tk.EW, pady=(px(10), 0))
+        ttk.Button(bottom, text="닫기", command=self.win.destroy).pack(side=tk.RIGHT)
+        self.btn_extract = ttk.Button(bottom, text="체크한 0건 추출", style='Run.TButton',
+                                      command=self.extract_checked, state=tk.DISABLED)
+        self.btn_extract.pack(side=tk.RIGHT, padx=(0, px(6)))
+
+        self.win.bind('<Escape>', lambda e: self.win.destroy())
+        self.win.grab_set()
+        self.query()
+
+    def _set_status(self, text, error=False):
+        self.label_status.config(text=text, foreground='#c62828' if error else '')
+
+    def _update_count(self):
+        k = len(self.checked)
+        self._set_status(f"{len(self.commits)}건 중 {k}건 체크")
+        self.btn_extract.config(text=f"체크한 {k}건 추출", state=tk.NORMAL if k else tk.DISABLED)
+
+    def _quick_range(self, days_back):
+        today = datetime.date.today()
+        self.set_range(today - datetime.timedelta(days=days_back), today)
+
+    def set_range(self, start, end):
+        self.var_start.set(start.isoformat())
+        self.var_end.set(end.isoformat())
+        self.query()
+
+    def query(self):
+        start, end = parse_date(self.var_start.get()), parse_date(self.var_end.get())
+        if start is None or end is None:
+            self._set_status("날짜 형식은 YYYY-MM-DD 입니다", error=True)
+            return
+        if start > end:
+            self._set_status("시작 날짜가 끝 날짜보다 늦습니다", error=True)
+            return
+
+        self._query_seq += 1
+        seq = self._query_seq
+        self._set_status("조회 중...")
+        self.btn_extract.config(state=tk.DISABLED)
+
+        svn_exe = get_svn_path()
+        if not os.path.exists(svn_exe):
+            svn_exe = 'svn'
+        # svn 이 날짜를 어느 시간대로 해석하든 빠지지 않도록 하루씩 넓혀 묻고, 기간은 parse_svn_log 에서 다시 거른다
+        rev_range = f"{{{start - datetime.timedelta(days=1)}}}:{{{end + datetime.timedelta(days=2)}}}"
+
+        def work():
+            try:
+                rc, stdout, stderr = run_svn(svn_exe, ['log', '--xml', '-v', '-r', rev_range], self.project_path)
+                if rc != 0:
+                    outcome = (None, (stderr.strip().splitlines() or ["svn log 실패"])[0])
+                else:
+                    outcome = (parse_svn_log(stdout, start, end), None)
+            except Exception as e:
+                outcome = (None, f"조회 실패: {e}")
+            self.app.root.after(0, lambda: self._show_result(seq, *outcome))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_result(self, seq, commits, error):
+        if seq != self._query_seq or not self.win.winfo_exists():
+            return  # 더 새 조회가 있거나 창이 닫혔다
+        self.commits = commits or []
+        self.checked.clear()
+        self.tree.delete(*self.tree.get_children())
+        self._show_detail()
+        if error:
+            self._set_status(error, error=True)
+            self.btn_extract.config(text="체크한 0건 추출", state=tk.DISABLED)
+            return
+        for c in self.commits:
+            first_line = c['message'].strip().splitlines()[0] if c['message'].strip() else ''
+            self.tree.insert('', tk.END, iid=str(c['revision']), values=(
+                self.UNCHECKED, c['revision'], c['time'].strftime('%m-%d %H:%M'),
+                c['author'], first_line, len(c['paths'])))
+        if self.commits:
+            self._update_count()
+        else:
+            self._set_status("기간 안에 커밋이 없습니다")
+            self.btn_extract.config(text="체크한 0건 추출", state=tk.DISABLED)
+
+    def _toggle(self, iid):
+        if not iid:
+            return
+        rev = int(iid)
+        if rev in self.checked:
+            self.checked.discard(rev)
+        else:
+            self.checked.add(rev)
+        self.tree.set(iid, 'check', self.CHECKED if rev in self.checked else self.UNCHECKED)
+        self._update_count()
+
+    def _set_all(self, on):
+        self.checked = {c['revision'] for c in self.commits} if on else set()
+        for iid in self.tree.get_children():
+            self.tree.set(iid, 'check', self.CHECKED if on else self.UNCHECKED)
+        if self.commits:
+            self._update_count()
+
+    def _on_click(self, event):
+        if self.tree.identify_region(event.x, event.y) == 'cell' and self.tree.identify_column(event.x) == '#1':
+            self._toggle(self.tree.identify_row(event.y))
+
+    def _on_double_click(self, event):
+        # 체크 칸은 한 번 클릭으로 이미 바뀌므로 다른 칸 더블클릭만 토글
+        if self.tree.identify_region(event.x, event.y) == 'cell' and self.tree.identify_column(event.x) != '#1':
+            self._toggle(self.tree.identify_row(event.y))
+
+    def _show_detail(self):
+        selected = self.tree.selection()
+        commit = next((c for c in self.commits if selected and str(c['revision']) == selected[0]), None)
+        lines = []
+        if commit:
+            lines = [f"r{commit['revision']} · {commit['author']} · {commit['time'].strftime('%Y-%m-%d %H:%M:%S')}",
+                     commit['message'].strip(), ""]
+            lines += [f"  {action} {path}" for action, path in commit['paths']]
+        self.text_detail.config(state=tk.NORMAL)
+        self.text_detail.delete('1.0', tk.END)
+        self.text_detail.insert('1.0', "\n".join(lines))
+        self.text_detail.config(state=tk.DISABLED)
+
+    def extract_checked(self):
+        if getattr(self.app, '_running', False):
+            self._set_status("추출이 진행 중입니다", error=True)
+            return
+        if not self.checked:
+            return
+        self.app.var_revision.set(','.join(str(r) for r in sorted(self.checked)))
+        self.win.destroy()
+        self.app.run_extraction_thread()
+
+
 class SVNExtractorApp:
     def __init__(self, root):
         self.root = root
