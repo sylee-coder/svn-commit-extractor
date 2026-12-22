@@ -1,61 +1,91 @@
-# SVN Commit Extractor
+# SVN EXTRACTOR (SVN 커밋 파일 자동 추출 프로그램)
 
-SVN 특정 리비전에서 변경된 파일을 Working Copy로부터 타임스탬프 폴더로 자동 추출하는 Windows GUI 도구.
+SVN 특정 리비전에서 변경된 파일을 Working Copy로부터 타임스탬프 배포 폴더로 자동 추출하는 **Windows 네이티브 GUI 도구 (v2.0 — Swiss Editorial Edition)**.
 
-`.java` 파일 수정 시 컴파일된 `.class` 파일(내부 클래스 `$` 포함)도 함께 추출하고, 소스 루트 아래 리소스(`.xml`, `.properties` 등)는 `WEB-INF/classes` 트리 구조에 맞춰 자동 복사한다.
+`.java` 파일 수정 시 컴파일된 `.class` 파일(내부 클래스 `$` 포함)도 함께 추출하고, 소스 루트 아래 리소스(`.xml`, `.properties` 등)는 `WEB-INF/classes` 트리 구조에 맞춰 자동 복사합니다.
 
-## 주요 기능
+## 주요 기능 (v2.0)
 
-- SVN 리비전 단위, 범위(`100:200`), 여러 개(`100,105`, 범위와 혼용 가능) 지정 추출
-- 커밋 히스토리: 오늘·어제·최근 7일 또는 기간을 지정해 커밋 목록(작성자·메시지·바뀐 파일)을 보고, 체크한 리비전만 바로 추출
-- 파일 필터: 특정 파일·확장자만 추출(`*.java; *.jsp`) 또는 제외(`!*.css`), `/` 포함 시 경로 기준
-- 한글 경로 지원 (`svn diff --summarize --xml` 사용)
-- 삭제된 파일(`D` 상태)은 복사하지 않고 변경목록 파일에 서버 쪽 대응 경로와 함께 정리
-- `.java` 변경 시 대응하는 `.class` / `$InnerClass.class` 자동 탐색 및 복사 (테스트 소스 제외)
-- 소스 루트 아래 리소스 변경 시 `WEB-INF/classes` 트리 구조로 패키지 경로 유지 복사 (`src/main/webapp`, `src/test` 제외)
-- 확인 필요 경고: 누락 파일, 커밋 안 된 로컬 변경, 입력 리비전 이후 재수정·Working Copy 미반영, 빌드 안 된 `.class`
-- 추출 폴더에 `_변경목록.txt` 저장 (추출·삭제·확인 필요 목록, 전체 로그)
-- 다크 테마 화면(제목 표시줄 포함), 얇은 진행 막대, 색 구분 로그, 숫자 카드 결과 요약, 고해상도(DPI) 화면 대응
+### UI / UX
+- **Edge WebView2 + Pretendard Variable 네이티브 UI**: 고해상도(Per-Monitor DPI V2) DirectWrite 선명 렌더링, 점 없는 숫자 `0`, 1px 스위스 헤어라인 그리드 (`pywebview` 미설치 환경에서는 Tkinter 폴백 지원)
+- **통합 스플릿 워크스페이스 (팝업 제거)**: 상단 3-Cell 컨텍스트 바(`01 PROJECT` · `02 FILTER & BUILD` · `03 OUTPUT`) + 좌측 상시 **커밋 타임라인** + 우측 **배포 요약·사전 점검**
+- **PAPER LIGHT ↔ INK DARK 듀얼 테마**: 원클릭 테마 전환 시 Windows 11 네이티브 제목 표시줄(DWM)까지 실시간 동기화 및 설정 자동 저장
+- **스마트 커밋 타임라인 & 스위스 달력**:
+  - 기본 조회 `오늘` (`오늘~오늘`), `어제` (`어제~오늘`), `최근 7일` (`6일 전~오늘`), 월별 **2-클릭 범위 선택 달력** + 직접 입력(`YYYY-MM-DD`)
+  - **작성자 필터(`작성자 전체 ▾`)** 및 실시간 검색(리비전·작성자·메시지·경로), 쉬머 스켈레톤 로더, 인라인 커밋 상세 보기
+  - 커밋 체크 ↔ 리비전 입력칸(`27376`, `r27376`, `27376:27387`, `27376,27387`) **양방향 동기화**
+- **원클릭 스마트 필터 팝오버 (`+ 필터 ▾`)**:
+  - 자주 쓰는 확장자(`*.java`, `*.jsp`, `*.js`, `*.css`, `*.xml`, `*.properties`, `*.sql`, `*.html`) 원클릭 `포함 → 제외(!) → 해제` 순환 토글
+  - `!` 문법을 외우지 않아도 직접 패턴을 `포함` / `제외(!)` 버튼으로 추가(동일 패턴 포함·제외 모순 자동 방지)
+  - 프리셋(`전체` · `Java` · `웹(!CSS)` · `백엔드` · `프론트` · `CSS만 제외`) 및 필터 활성화 주황 인디케이터
+- **사전 점검(Pre-flight Preview) & 안전도 게이지**: 커밋 체크 즉시 로컬 파일 누락·`.class` 미빌드·구버전 `.class`를 미리 진단하고, 2×2 대형 KPI + 비례 안전도 게이지 바로 시각화
+- **추출 완료 알림 모달**: 추출 완료 즉시 결과 요약, 확인 필요 사유별 집계, 폴더 경로를 중앙 알림 카드로 띄워 **`결과 폴더 열기` · `확인 필요 보기` · `_변경목록.txt`** 로 바로 이동
+- **3-탭 하단 서랍**: `진행 로그` · `_변경목록.txt` · **`폴더 구조`**(배포 폴더 ASCII 트리 미리보기)
+- **최근 프로젝트 / 저장 위치 기록**: 최대 8개 경로 빠른 전환 및 경로 클릭 시 탐색기 바로 열기
+
+### 핵심 추출 및 안정성 기능
+- **한글 경로 및 CP949 깨짐 커밋 메시지 자동 복원**: `svn diff --summarize --xml` UTF-8 파싱 + TortoiseSVN Latin-1/CP949 깨짐 메시지 자동 복원 + XML 1.0 제어문자 정화(`parse_xml_safe`)
+- 삭제된 파일(`D` 상태)은 복사하지 않고 `_변경목록.txt`에 서버 쪽 대응 `WEB-INF/classes` 경로와 함께 정리
+- `.java` 변경 시 정규식 기반 `package` 파싱(BOM·주석·패키지명 내 `package` 단어 안전) 후 `.class` / `$InnerClass.class` 자동 탐색·복사 (테스트 소스 `src/test/` 제외)
+- 소스 루트 아래 리소스 변경 시 `WEB-INF/classes` 트리 구조 유지 복사 (`src/main/webapp`, `src/test` 제외)
+- 확인 필요 경고: 누락 파일, 커밋 안 된 로컬 변경, 입력 리비전 이후 재수정·Working Copy 미반영, `.java`보다 오래된 `.class`
 - 멀티 모듈 프로젝트에서 `WEB-INF/classes` 복수 탐색 및 Java 파일 위치 기준 자동 선택
-- 실행 중 취소 기능
-- 마지막 입력값(경로, 옵션) 자동 저장 및 복원
+- 실행 중 취소 기능 및 같은 초 연속 실행 시 타임스탬프 폴더 충돌 방지(`_2`, `_3`)
+
+## 키보드 단축키
+
+| 단축키 | 동작 |
+| :--- | :--- |
+| `Space` | 선택한 커밋 체크 / 해제 |
+| `F5` / `Ctrl+R` | 커밋 히스토리 새로고침 |
+| `Ctrl+F` | 커밋 검색 입력칸 포커스 |
+| `Ctrl+Enter` | 추출 즉시 실행 |
+| `Ctrl+L` | 하단 진행 로그 / `_변경목록.txt` / 폴더 구조 서랍 토글 |
+| `ESC` | 열린 팝오버·달력·완료 모달 닫기 |
 
 ## 요구 사항
 
-- **Windows** 전용
-- Python 3.8 이상 (직접 실행 시)
-- TortoiseSVN 또는 시스템 PATH에 `svn` 명령어
+- **Windows 10 / 11 (64비트)** (Edge WebView2 기본 탑재)
+- Python 3.10 이상 (소스 직접 실행 시)
+- `pywebview` (`pip install pywebview` — WebView2 UI 실행 및 EXE 빌드 시 필요; 미설치 시 표준 `tkinter` UI로 자동 폴백)
+- 번들 `bin/svn.exe` 또는 시스템 PATH의 `svn` 명령어
 
-## 실행 방법
+## 실행 및 빌드
 
 ### Python으로 직접 실행
 
 ```bash
+pip install pywebview
 python svn_extractor.py
 ```
 
-> 스크립트와 같은 위치에 `bin/svn.exe`가 있으면 우선 사용, 없으면 시스템 PATH의 `svn`으로 폴백.
+> 스크립트와 같은 위치에 `bin/svn.exe`가 있으면 우선 사용, 없으면 시스템 PATH의 `svn`으로 폴백합니다.
 
-### 폴더형으로 패키징 (PyInstaller)
+### 폴더형(onedir) EXE 패키징 (Windows PyInstaller)
 
 ```bash
 pyinstaller --noconfirm svn_extractor.spec
 ```
 
-`dist/svn_extractor/` 폴더(`svn_extractor.exe` + `_internal/`)가 생성된다. 배포는 이 폴더째로 한다.
-스펙 파일은 폴더형(onedir)으로 빌드하고 `bin/` 중 svn 실행에 필요한 파일만 넣는다. 실행할 때 임시 폴더에 풀지 않아 창이 약 0.5초 만에 뜬다(파일 하나 방식은 2~3초).
+`dist/svn_extractor/` 폴더(`svn_extractor.exe` + `_internal/`)가 생성됩니다. 스펙 파일에는 `bin/`(필수 svn 바이너리), `ui/`(`index.html` · `PretendardVariable.woff2`), `fonts/`, `pywebview` 런타임, `app_icon.ico`가 모두 포함됩니다.
 
-## 사용 방법
+### 테스트 실행
 
-1. **프로젝트 경로** — SVN Working Copy 루트 경로 선택
-2. **리비전 번호** — 단일(`123`), 범위(`100:200`), 여러 개(`100,105`) 입력
-   - 리비전 번호를 모르면 `히스토리` 버튼 → 기간 조회 → 체크 → `체크한 N건 추출`
-3. **파일 필터** (선택) — 비우면 전체, 예: `*.java`, `*.jsp; !*Layout.jsp`
-4. **대상 폴더** — 추출 결과를 저장할 폴더 선택
-5. **실행** 버튼 클릭
+```bash
+python -m unittest discover -s tests -v
+```
 
-추출이 완료되면 `대상 폴더/YYYYMMDDHHmmSS/` 형태의 타임스탬프 폴더에 파일이 저장된다.
+## 프로젝트 구조
 
-## 의존성
-
-표준 라이브러리만 사용 — `tkinter`, `subprocess`, `shutil`, `threading`, `datetime`, `xml.etree`, `fnmatch`, `ctypes`. 별도 `pip install` 불필요.
+```text
+01_project_svn/
+├── svn_extractor.py      # 핵심 SVN/추출 엔진 + PyWebView 브릿지 + Tkinter 폴백
+├── app_icon.ico          # Windows EXE / 작업표시줄 멀티사이즈 아이콘
+├── ui/
+│   ├── index.html        # Swiss Editorial Light / Ink Dark WebView2 UI
+│   └── PretendardVariable.woff2
+├── fonts/                # 내장 나눔고딕(Tkinter 폴백용) + OFL.txt
+└── tests/
+    ├── test_history.py
+    └── test_extractor_comprehensive.py
+```

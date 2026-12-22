@@ -12,11 +12,18 @@ Java 기반 웹 프로젝트의 배포 작업을 지원하기 위해, `.java` �
 
 ```
 01_project_svn/
-  svn_extractor.py          # 개발 중인 소스 (편집 대상)
+  svn_extractor.py          # 개발 중인 소스 (코어 엔진 + PyWebView 브릿지 + Tkinter 폴백)
+  app_icon.ico              # EXE 및 작업표시줄 멀티사이즈 아이콘
+  ui/                       # WebView2 Swiss Editorial UI (index.html, PretendardVariable.woff2)
+  fonts/                    # 내장 폰트 (NanumGothic-Regular/Bold.ttf, OFL.txt — Tkinter 폴백용)
+  tests/                    # 단위·E2E·GUI 테스트 스위트 (25개)
 
 00_Completion/SVN 소스 추출기/
   svn_extractor.py          # 배포된 완성본 소스
-  svn_extractor.spec        # PyInstaller 스펙 파일 (폴더형 + bin 중 svn 필요 파일만)
+  app_icon.ico              # EXE 아이콘
+  ui/                       # WebView2 UI 자산 (spec datas 포함)
+  fonts/                    # 내장 폰트 (spec datas 포함)
+  svn_extractor.spec        # PyInstaller 스펙 파일 (폴더형 + bin 필수 svn + ui/fonts/webview)
   bin/                      # TortoiseSVN 바이너리 묶음 (svn.exe 포함)
   build/                    # PyInstaller 빌드 중간 산출물
   dist/                     # 배포 폴더(svn_extractor/), 사용설명서.txt, 배포 zip
@@ -55,7 +62,9 @@ pyinstaller --noconfirm svn_extractor.spec
 
 ## 의존성
 
-표준 라이브러리만 사용 (`tkinter`, `subprocess`, `shutil`, `threading`, `datetime`, `xml.etree`, `fnmatch`, `ctypes`). 별도 `pip install` 불필요.
+- **UI 실행 (권장)**: `pywebview` (Windows 내장 Edge WebView2 사용, `pip install pywebview`). 미설치 환경에서는 표준 라이브러리 `tkinter` UI로 자동 폴백한다.
+- **코어 엔진**: 표준 라이브러리만 사용 (`subprocess`, `shutil`, `threading`, `datetime`, `xml.etree`, `fnmatch`, `ctypes`, `re`, `json`).
+- **XML 안전 파싱 및 깨짐 복원**: `parse_xml_safe()`로 불법 XML 1.0 제어문자를 정화하고, `fix_mojibake()`로 TortoiseSVN Latin-1/CP949 깨짐 커밋 메시지를 자동 복원한다.
 
 ## 주의 사항
 

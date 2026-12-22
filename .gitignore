@@ -5,3 +5,4 @@ __pycache__/
 .idea/
 build/
 dist/
+svn_extractor_config.json
