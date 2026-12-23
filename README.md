@@ -67,7 +67,7 @@ python svn_extractor.py
 pyinstaller --noconfirm svn_extractor.spec
 ```
 
-`dist/svn_extractor/` 폴더(`svn_extractor.exe` + `_internal/`)가 생성됩니다. 스펙 파일에는 `bin/`(필수 svn 바이너리), `ui/`(`index.html` · `PretendardVariable.woff2`), `fonts/`, `pywebview` 런타임, `app_icon.ico`가 모두 포함됩니다.
+`dist/svn_extractor/` 폴더(`svn_extractor.exe` + `svn_extractor.exe.config` + `_internal/`)가 생성됩니다. 스펙 파일에는 `bin/`(필수 svn 바이너리), `ui/`(`index.html` · `PretendardVariable.woff2`), `fonts/`, `pywebview` 런타임, `app_icon.ico`가 모두 포함되며, `svn_extractor.exe.config`가 함께 배치되어 UNC/네트워크 경로(`\\wsl.localhost` 등)나 인터넷에서 내려받은 ZIP(차단 해제 전)에서도 WebView2 UI가 정상 구동됩니다.
 
 ### 테스트 실행
 
@@ -79,12 +79,13 @@ python -m unittest discover -s tests -v
 
 ```text
 01_project_svn/
-├── svn_extractor.py      # 핵심 SVN/추출 엔진 + PyWebView 브릿지 + Tkinter 폴백
-├── app_icon.ico          # Windows EXE / 작업표시줄 멀티사이즈 아이콘
+├── svn_extractor.py          # 핵심 SVN/추출 엔진 + PyWebView 브릿지 + Tkinter 폴백
+├── svn_extractor.exe.config  # .NET loadFromRemoteSources 설정 (UNC·다운로드 ZIP WebView2 로드)
+├── app_icon.ico              # Windows EXE / 작업표시줄 멀티사이즈 아이콘
 ├── ui/
-│   ├── index.html        # Swiss Editorial Light / Ink Dark WebView2 UI
+│   ├── index.html            # Swiss Editorial Light / Ink Dark WebView2 UI
 │   └── PretendardVariable.woff2
-├── fonts/                # 내장 나눔고딕(Tkinter 폴백용) + OFL.txt
+├── fonts/                    # 내장 나눔고딕(Tkinter 폴백용) + OFL.txt
 └── tests/
     ├── test_history.py
     └── test_extractor_comprehensive.py
