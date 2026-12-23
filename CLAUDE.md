@@ -13,6 +13,7 @@ Java 기반 웹 프로젝트의 배포 작업을 지원하기 위해, `.java` �
 ```
 01_project_svn/
   svn_extractor.py          # 개발 중인 소스 (코어 엔진 + PyWebView 브릿지 + Tkinter 폴백)
+  svn_extractor.exe.config  # .NET loadFromRemoteSources 설정 (UNC·인터넷 다운로드 WebView2 로드 필수)
   app_icon.ico              # EXE 및 작업표시줄 멀티사이즈 아이콘
   ui/                       # WebView2 Swiss Editorial UI (index.html, PretendardVariable.woff2)
   fonts/                    # 내장 폰트 (NanumGothic-Regular/Bold.ttf, OFL.txt — Tkinter 폴백용)
